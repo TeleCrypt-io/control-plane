@@ -147,7 +147,7 @@ class Fixture:
             "application/octet-stream", "private-name", io.BytesIO(content), len(content), UserID.from_string(user),
         )
         media_id = str(mxc).rsplit("/", 1)[-1]
-        await self.wait(lambda: bool(self.cashier.uploads(media_id)))
+        await self.wait(lambda: bool(self.cashier.uploads(media_id)) and media_id not in self.module._accounting)
         return media_id
 
     async def redact(self, room, target, media_id, user=OWNER):
@@ -296,7 +296,7 @@ async def test_04_committed_upload_and_failed_commit_are_not_confused(f):
     assert not f.cashier.uploads(reserved_id)
     # Finish that upload; accounting uses the actual committed length and identity.
     await f.repo.create_or_update_content("application/octet-stream", None, io.BytesIO(b"ok"), 2, UserID.from_string(OWNER), media_id=reserved_id)
-    await f.wait(lambda: bool(f.cashier.uploads(reserved_id)))
+    await f.wait(lambda: bool(f.cashier.uploads(reserved_id)) and reserved_id not in f.module._accounting)
     assert f.cashier.uploads(reserved_id)[0]["size_bytes"] == 2
 
 
@@ -467,7 +467,7 @@ async def test_11_real_http_upload_gating_and_async_upload(f):
             else:
                 assert response.code == 200, body
                 media_id = body["content_uri"].rsplit("/", 1)[-1]
-                await f.wait(lambda: bool(f.cashier.uploads(media_id)))
+                await f.wait(lambda: bool(f.cashier.uploads(media_id)) and media_id not in f.module._accounting)
                 assert f.cashier.uploads(media_id)[0]["size_bytes"] == 5
         reserved, _ = await f.repo.create_media_id(UserID.from_string(OWNER))
         reserved_id = reserved.rsplit("/", 1)[-1]
@@ -477,7 +477,7 @@ async def test_11_real_http_upload_gating_and_async_upload(f):
         )
         body = await make_deferred_yieldable(readBody(response))
         assert response.code == 200, body
-        await f.wait(lambda: bool(f.cashier.uploads(reserved_id)))
+        await f.wait(lambda: bool(f.cashier.uploads(reserved_id)) and reserved_id not in f.module._accounting)
         assert f.cashier.uploads(reserved_id)[0]["size_bytes"] == 11
     finally:
         await listener.stopListening()
