@@ -1,4 +1,4 @@
-# Hash-locked wheel-only tooling for the tier-controller wheel build.
+# Hash-locked wheel-only tooling for the tc-controller wheel build.
 --only-binary=:all:
 --require-hashes
 build==1.5.0 --hash=sha256:13f3eecb844759ab66efec90ca17639bbf14dc06cb2fdf37a9010322d9c50a6f

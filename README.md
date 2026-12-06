@@ -44,16 +44,33 @@ authoritative due actions and does not invent a second clock. Paid entitlement r
 projected by Cashier's signed provider webhook. Operator MAS locks remain separate and are
 never cleared by this run.
 
-The Synapse policy reads the native local `user_type` (`free`, `paid`, or
-`paid_over_quota`) for upload and messaging decisions. Storage rooms are identified by the
-fixed `m.room.power_levels` marker
-`org.matrix.msc3089.branch = 100`; creation establishes one owner at level 100 and leaves
-members as readers through the native power-level defaults.
+The `tc_controller.TcController` policy runs on stock upstream Synapse 1.166.0. It reads
+native local `user_type` (`free`, `paid`, or `paid_over_quota`): only `paid` accounts may
+upload, up to 128 MiB per file, or enable a Storage vault. Vaults use the state event
+`org.matrix.msc3088.purpose`, state key `org.matrix.msc3089.data_tree`, with
+`org.matrix.msc3088.enabled: true`. Both room creation and subsequent state events enforce
+this capability. Rooms require encryption; plaintext messages and stickers are rejected.
+Free message limits are 0.5/s with burst 10; paid and over-quota limits are 1/s with burst 20.
 
 The policy sends media accounting to Cashier with its own bearer credential at the private
 `/internal/cashier/file_upload_webhook` and `/internal/cashier/file_delete_webhook` routes.
-Notifications happen after the media operation commits: failures are logged, do not reject or
-roll back that operation, and may leave usage accounting temporarily behind.
+The media spam callback collects candidates; a background lookup reports only committed local
+originals, using their stored uploader and byte length. Failed or incomplete uploads are never
+billed. Missed upload notifications recover through Cashier's daily inventory reconciliation.
+
+Clients delete an attachment through a standard `m.room.redaction` targeting its event and
+carrying `io.telecrypt.media_id` in `content`. Only ordinary local media IDs are accepted;
+URL-preview cache IDs, remote media and paths are excluded. The redaction sender must be both
+the attachment-event sender and the local media uploader. Room administration alone grants
+no right to delete another user's bytes.
+
+Verified deletion intents persist as opaque redaction-event/media-ID pairs in a local journal;
+no filenames, room names or user IDs are written there. The policy uses stock Synapse's
+`MediaRepository.delete_local_media_ids` and verifies that the original, thumbnail directory
+and metadata are absent before notifying Cashier. Failed disk cleanup or Cashier acknowledgement
+keeps the journal entry for retry. Recovery runs shortly after startup and every 24 hours
+through Synapse's native background scheduler. Journal entries disappear only after both
+physical deletion and Cashier acknowledgement.
 
 ## Private service endpoints
 
@@ -61,7 +78,13 @@ Janitor requires `MAS_ADMIN_URL` and `SYNAPSE_ADMIN_URL`. Plan requires
 `MAS_INTERNAL_URL` for its ordinary OIDC calls and receives no administrative
 credentials. Configure these URLs to the Matrix host's private ingress. The Synapse
 module requires `cashier_internal_url` in its module configuration, pointing to
-Cashier's private ingress. Per-service bearer credentials remain distinct.
+Cashier's private ingress. Configure `modules[].module` as `tc_controller.TcController`,
+with `cashier_internal_url` and `pending_deletion_journal_path` under `modules[].config`.
+The journal defaults to `/staging/tc_pending_deletions.jsonl`; its parent directory must
+already exist on durable local storage writable by Synapse. Set `max_upload_size: 128M`
+in `homeserver.yaml` as well. Synapse receives only `CASHIER_SYNAPSE_TOKEN` (64 lowercase
+hexadecimal characters), never the Plan or Janitor credentials.
+Per-service bearer credentials remain distinct.
 Plan and Registration listen on all container interfaces; Salt publishes their
 ports only on host loopback behind the private application ingress.
 
@@ -78,7 +101,7 @@ The checks can also run locally with `scripts/check.sh`. Install Go 1.26.4,
 Python 3.12.14, and Docker; set `TEST_DATABASE_URL` to a disposable PostgreSQL
 17 database. The script runs Go tests and vet, builds the policy wheel using
 hash-pinned test requirements, then pulls the pinned Synapse image and tests
-the wheel inside it. Generated wheel output stays in `dist/tier-controller`.
+the wheel inside it. Generated wheel output stays in `dist/tc-controller`.
 
 Publishing a component release does not deploy or promote an environment.
 Salt Pillar selects the published image for deployment, and Salt SSH pulls it

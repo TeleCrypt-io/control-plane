@@ -3,8 +3,8 @@ requires = ["setuptools==84.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "telecrypt-tier-controller"
-version = "0.5.62"
+name = "telecrypt-tc-controller"
+version = "0.6.0"
 description = "TeleCrypt fail-closed Synapse capability-policy module"
 requires-python = ">=3.10"
 license = "LicenseRef-BUSL-1.1"
@@ -16,7 +16,7 @@ classifiers = [
 ]
 
 # The project root is the package directory itself so the released wheel installs the importable
-# package as ``tier_controller``.
+# package as ``tc_controller``.
 [tool.setuptools]
-packages = ["tier_controller"]
-package-dir = { tier_controller = "synapse-policy" }
+packages = ["tc_controller"]
+package-dir = { tc_controller = "synapse-policy" }
