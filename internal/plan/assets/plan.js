@@ -43,3 +43,20 @@ document.querySelectorAll("[data-leave-team]").forEach((button) => {
 document.querySelectorAll("[data-remove-member]").forEach((button) => {
 	button.addEventListener("click", reportFailure(() => removeMember(button.dataset.mxid)));
 });
+
+document.querySelectorAll("[data-checkout]").forEach((form) => {
+ form.addEventListener("submit", reportFailure(async (event) => {
+  event.preventDefault();
+  const button = form.querySelector("button");
+  button.disabled = true;
+  try {
+   const response = await fetch("/plan/checkout", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tier: form.tier.value, email: form.email.value.trim(), country: form.country.value.toUpperCase() }),
+   });
+   if (!response.ok) throw new Error(await response.text());
+   const result = await response.json();
+   location.assign(result.payment_link);
+  } finally { button.disabled = false; }
+ }));
+});

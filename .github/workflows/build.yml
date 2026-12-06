@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  GO_VERSION: "1.26.4"
+  GO_VERSION: "1.27.4"
   PYTHON_VERSION: "3.12.14"
   SYNAPSE_VERSION: "1.166.0"
   SYNAPSE_IMAGE: "ghcr.io/element-hq/synapse:v1.166.0@sha256:a307142714681c1e136c100273019f7e9cbf51068e243674b955f2718b3e1b26"
@@ -251,10 +251,6 @@ jobs:
           --env MAS_OIDC_CLIENT_SECRET=smoke-secret \
           --env PLAN_SESSION_KEY=ssssssssssssssssssssssssssssssss \
           --env CASHIER_PLAN_TOKEN=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-          --env PLAN_BILLING_LINK_TEAM=https://checkout.example.invalid/team \
-          --env PLAN_BILLING_LINK_BUSINESS=https://checkout.example.invalid/business \
-          --env PLAN_BILLING_LINK_BUSINESS_PLUS=https://checkout.example.invalid/business-plus \
-          --env PLAN_BILLING_LINK_MAX=https://checkout.example.invalid/max \
           --env PLAN_BILLING_PORTAL_URL=https://portal.example.invalid/login \
           "$IMAGE_REF" /plan
           wait_for_status() {

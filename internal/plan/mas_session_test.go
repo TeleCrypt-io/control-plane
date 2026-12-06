@@ -93,7 +93,7 @@ func TestMASSessionLoginRevocationOutageAndLogoutRetry(t *testing.T) {
 		t.Fatalf("cross-origin logout: %d", rec.Code)
 	}
 	outage = true
-	for _, path := range []string{"/plan/overview", "/plan/members/leave", "/plan/logout"} {
+	for _, path := range []string{"/plan/overview", "/plan/members/leave", "/plan/checkout", "/plan/logout"} {
 		method := "POST"
 		if path == "/plan/overview" {
 			method = "GET"
@@ -110,6 +110,9 @@ func TestMASSessionLoginRevocationOutageAndLogoutRetry(t *testing.T) {
 	if rec := call("GET", "/plan/overview", origin); strings.Contains(rec.Body.String(), "Signed in as") {
 		t.Fatal("revoked page retained management access")
 	}
+	if rec := call("POST", "/plan/checkout", origin); rec.Code != 401 {
+		t.Fatalf("revoked checkout: %d", rec.Code)
+	}
 	active = true
 	failRevoke = true
 	if rec := call("POST", "/plan/logout", origin); rec.Code != 503 || len(rec.Result().Cookies()) != 0 {
@@ -117,7 +120,7 @@ func TestMASSessionLoginRevocationOutageAndLogoutRetry(t *testing.T) {
 	}
 	failRevoke = false
 	rec := call("POST", "/plan/logout", origin)
-	if rec.Code != 303 || len(rec.Result().Cookies()) != 1 || rec.Result().Cookies()[0].MaxAge != -1 || active {
+	if rec.Code != 303 || len(rec.Result().Cookies()) != 2 || rec.Result().Cookies()[0].MaxAge != -1 || active {
 		t.Fatalf("logout: %d %+v", rec.Code, rec.Result().Cookies())
 	}
 	if rec := call("POST", "/plan/members/leave", origin); rec.Code != 401 {

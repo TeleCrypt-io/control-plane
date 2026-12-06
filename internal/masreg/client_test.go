@@ -1012,3 +1012,17 @@ func TestMASRequestErrorsPreserveCompleteRawTransportText(t *testing.T) {
 		t.Fatalf("registerPublicNativeClient did not preserve complete raw transport diagnostic: %v", err)
 	}
 }
+
+func TestMalformedTokenResponseOmitsCredentialsFromError(t *testing.T) {
+	for _, body := range []string{
+		`{"access_token":"synthetic-access-secret","refresh_token":"synthetic-refresh-secret","expires_in":0}`,
+		`{"access_token":"synthetic-access-secret","refresh_token":"synthetic-refresh-secret","expires_in":"bad"}`,
+		`{"access_token":"synthetic-access-secret","refresh_token":"synthetic-refresh-secret",`,
+	} {
+		s := &session{baseURL: "https://mas.example", publicHTTPClient: &http.Client{Transport: &flakyTransport{calls: 1, body: body}}}
+		_, err := s.pollDeviceToken(t.Context(), "client", &deviceAuthorization{DeviceCode: "device", UserCode: "user", ExpiresIn: 60, Interval: 1})
+		if err == nil || strings.Contains(err.Error(), "synthetic-access-secret") || strings.Contains(err.Error(), "synthetic-refresh-secret") || !strings.Contains(err.Error(), "status 200") {
+			t.Fatalf("unsafe or missing token diagnostic: %v", err)
+		}
+	}
+}

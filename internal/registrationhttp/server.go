@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/TeleCrypt-io/controlplane/internal/agent"
+	"github.com/TeleCrypt-io/controlplane/internal/httpdiag"
 	"github.com/TeleCrypt-io/controlplane/internal/registrationfailure"
 )
 
@@ -81,11 +82,15 @@ func (s *Server) handleRegistration(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	result, err := s.provisioner.ProvisionAgent(provisioningCtx)
 	if err != nil {
-		// Only the finite code and generic message cross the public boundary; the complete error
-		// is retained in internal logs.
+		// Logs retain only the operation and status; upstream bodies can contain credentials.
 		code := registrationfailure.Code(err)
 		w.Header().Set(registrationErrorHeader, code)
-		slog.Error("registration: provisioning failed", "code", code, "error", err.Error())
+		attrs := []any{"code", code}
+		var upstream *httpdiag.ResponseError
+		if errors.As(err, &upstream) {
+			attrs = append(attrs, "upstream_operation", upstream.Operation, "upstream_status", upstream.StatusCode)
+		}
+		slog.Error("registration: provisioning failed", attrs...)
 		status := http.StatusInternalServerError
 		if errors.Is(err, context.DeadlineExceeded) {
 			status = http.StatusGatewayTimeout

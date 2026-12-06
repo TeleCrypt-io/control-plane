@@ -148,3 +148,22 @@ type CashierError struct {
 }
 
 func (e *CashierError) Error() string { return fmt.Sprintf("cashier returned %d", e.StatusCode) }
+
+func (c *HTTPCashierClient) CreateCheckout(ctx context.Context, principal Principal, request CheckoutRequest) (string, error) {
+	body, err := json.Marshal(request)
+	if err != nil {
+		return "", err
+	}
+	var result struct {
+		PaymentLink string `json:"payment_link"`
+	}
+	err = c.do(ctx, principal, http.MethodPost, "/internal/cashier/checkout", body, &result, http.StatusOK)
+	if err != nil {
+		return "", err
+	}
+	parsed, err := url.Parse(result.PaymentLink)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
+		return "", errors.New("invalid checkout payment link")
+	}
+	return result.PaymentLink, nil
+}

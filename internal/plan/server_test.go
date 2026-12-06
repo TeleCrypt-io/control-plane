@@ -16,10 +16,14 @@ import (
 )
 
 type fakeCashier struct {
-	principal Principal
-	removed   string
-	state     PlanState
-	planErr   error
+	checkout      CheckoutRequest
+	checkoutLink  string
+	checkoutErr   error
+	checkoutCalls int
+	principal     Principal
+	removed       string
+	state         PlanState
+	planErr       error
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -51,13 +55,7 @@ func testServer() *Server {
 		MASClientID:        "plan",
 		MASClientSecret:    "test-secret",
 		PlanSessionKey:     "test-session-key",
-		BillingLinks: []BillingLink{
-			{DisplayName: "Team", URL: "https://checkout.example/team"},
-			{DisplayName: "Business", URL: "https://checkout.example/business"},
-			{DisplayName: "Business+", URL: "https://checkout.example/business-plus"},
-			{DisplayName: "Max", URL: "https://checkout.example/max"},
-		},
-		BillingPortalURL: "https://billing.example/portal",
+		BillingPortalURL:   "https://billing.example/portal",
 	}, nil)
 	srv.oidc.httpClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"active":true,"username":"alice","client_id":"plan","token_type":"refresh_token"}`)), Header: make(http.Header)}, nil
@@ -500,8 +498,8 @@ func TestServerRoutesNewAndExistingSubscriptionsThroughExpectedBillingFlow(t *te
 			name: "new subscriber",
 			plan: &Plan{AccessStatus: "free", BillingOwnerMXID: "@alice:stage.telecrypt.io", MemberLimit: 1},
 			want: []string{
-				`href="https://checkout.example/team?metadata_owner_mxid=%40alice%3Astage.telecrypt.io" target="_blank" rel="noopener noreferrer">Team</a>`,
-				`href="https://checkout.example/business?metadata_owner_mxid=%40alice%3Astage.telecrypt.io" target="_blank" rel="noopener noreferrer">Business</a>`,
+				`<option value="team">Team</option>`,
+				`<option value="business">Business</option>`,
 			},
 			notWant: []string{"billing.example/portal"},
 		},
@@ -510,7 +508,7 @@ func TestServerRoutesNewAndExistingSubscriptionsThroughExpectedBillingFlow(t *te
 			plan: &Plan{AccessStatus: "free", BillingOwnerMXID: "@alice:stage.telecrypt.io", HasBillingAccount: true, MemberLimit: 1},
 			want: []string{
 				`href="https://billing.example/portal" target="_blank" rel="noopener noreferrer">Open billing portal</a>`,
-				`href="https://checkout.example/team?metadata_owner_mxid=%40alice%3Astage.telecrypt.io" target="_blank" rel="noopener noreferrer">Team</a>`,
+				`<option value="team">Team</option>`,
 			},
 		},
 		{
@@ -518,7 +516,7 @@ func TestServerRoutesNewAndExistingSubscriptionsThroughExpectedBillingFlow(t *te
 			plan: &Plan{AccessStatus: "free", BillingOwnerMXID: "@alice:stage.telecrypt.io", HasBillingAccount: true, MemberLimit: 1},
 			want: []string{
 				`href="https://billing.example/portal" target="_blank" rel="noopener noreferrer">Open billing portal</a>`,
-				`href="https://checkout.example/team?metadata_owner_mxid=%40alice%3Astage.telecrypt.io" target="_blank" rel="noopener noreferrer">Team</a>`,
+				`<option value="team">Team</option>`,
 			},
 		},
 		{
@@ -906,4 +904,15 @@ func TestHealth(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("health status = %d, want 200", response.Code)
 	}
+}
+
+func (f *fakeCashier) CreateCheckout(_ context.Context, principal Principal, request CheckoutRequest) (string, error) {
+	f.principal = principal
+	f.checkout = request
+	f.checkoutCalls++
+	return f.checkoutLink, f.checkoutErr
+}
+
+func (c *errorCashier) CreateCheckout(context.Context, Principal, CheckoutRequest) (string, error) {
+	return "", &CashierError{StatusCode: c.status, Message: c.message}
 }

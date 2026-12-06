@@ -16,18 +16,14 @@ const (
 func setRequiredPlanEnv(t *testing.T) {
 	t.Helper()
 	for key, value := range map[string]string{
-		"SERVER_NAME":                     "example.invalid",
-		"BILLING_ENVIRONMENT":             "test",
-		"CASHIER_PLAN_TOKEN":              testPlanToken,
-		"MAS_INTERNAL_URL":                "http://mas.matrix:8082",
-		"MAS_OIDC_CLIENT_ID":              testPlanClientID,
-		"MAS_OIDC_CLIENT_SECRET":          "test-secret",
-		"PLAN_SESSION_KEY":                strings.Repeat("s", 32),
-		"PLAN_BILLING_LINK_TEAM":          "https://checkout.example.invalid/team",
-		"PLAN_BILLING_LINK_BUSINESS":      "https://checkout.example.invalid/business",
-		"PLAN_BILLING_LINK_BUSINESS_PLUS": "https://checkout.example.invalid/business-plus",
-		"PLAN_BILLING_LINK_MAX":           "https://checkout.example.invalid/max",
-		"PLAN_BILLING_PORTAL_URL":         "https://portal.example.invalid/login",
+		"SERVER_NAME":             "example.invalid",
+		"BILLING_ENVIRONMENT":     "test",
+		"CASHIER_PLAN_TOKEN":      testPlanToken,
+		"MAS_INTERNAL_URL":        "http://mas.matrix:8082",
+		"MAS_OIDC_CLIENT_ID":      testPlanClientID,
+		"MAS_OIDC_CLIENT_SECRET":  "test-secret",
+		"PLAN_SESSION_KEY":        strings.Repeat("s", 32),
+		"PLAN_BILLING_PORTAL_URL": "https://portal.example.invalid/login",
 	} {
 		t.Setenv(key, value)
 	}
@@ -88,10 +84,6 @@ func TestLoadPlanDerivesPublicURLsFromServerName(t *testing.T) {
 		t.Fatal("Plan did not load its Cashier credential")
 	}
 	for field, values := range map[string][2]string{
-		"Team":             {cfg.BillingLinkTeam, "https://checkout.example.invalid/team"},
-		"Business":         {cfg.BillingLinkBusiness, "https://checkout.example.invalid/business"},
-		"BusinessPlus":     {cfg.BillingLinkBusinessPlus, "https://checkout.example.invalid/business-plus"},
-		"Max":              {cfg.BillingLinkMax, "https://checkout.example.invalid/max"},
 		"BillingPortalURL": {cfg.BillingPortalURL, "https://portal.example.invalid/login"},
 	} {
 		got, want := values[0], values[1]
@@ -150,7 +142,7 @@ func TestLoadPlanRequiresValidMASInternalURL(t *testing.T) {
 	}
 }
 
-func TestLoadPlanRequiresHTTPSBillingLinks(t *testing.T) {
+func TestLoadPlanRequiresHTTPSBillingPortal(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		value string
@@ -161,8 +153,8 @@ func TestLoadPlanRequiresHTTPSBillingLinks(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setRequiredPlanEnv(t)
-			t.Setenv("PLAN_BILLING_LINK_TEAM", tc.value)
-			if _, err := LoadPlan(); err == nil || !strings.Contains(err.Error(), "PLAN_BILLING_LINK_TEAM") {
+			t.Setenv("PLAN_BILLING_PORTAL_URL", tc.value)
+			if _, err := LoadPlan(); err == nil || !strings.Contains(err.Error(), "PLAN_BILLING_PORTAL_URL") {
 				t.Fatalf("LoadPlan error = %v, want unsafe link rejection", err)
 			}
 		})
@@ -493,6 +485,25 @@ func TestLoadPlanRejectsMASAdminEnvironment(t *testing.T) {
 			t.Setenv(name, "privileged-value")
 			if _, err := LoadPlan(); err == nil || !strings.Contains(err.Error(), name) {
 				t.Fatalf("LoadPlan = %v, want rejected %s", err, name)
+			}
+		})
+	}
+}
+
+func TestJanitorProtectedIdentitiesAreExactLocalMXIDs(t *testing.T) {
+	for _, value := range []string{"@cashier:example.invalid, @_livekit_bot:example.invalid", "@cashier:foreign.invalid", "cashier", "@bad space:example.invalid"} {
+		t.Run(value, func(t *testing.T) {
+			setRequiredJanitorEnv(t)
+			t.Setenv("JANITOR_PROTECTED_MXIDS", value)
+			cfg, err := LoadJanitor()
+			if strings.Contains(value, "foreign") || value == "cashier" || strings.Contains(value, "space") {
+				if err == nil {
+					t.Fatal("accepted invalid protected identity")
+				}
+				return
+			}
+			if err != nil || len(cfg.ProtectedMXIDs) != 2 {
+				t.Fatalf("protected config error=%v", err)
 			}
 		})
 	}

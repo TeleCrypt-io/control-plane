@@ -2,7 +2,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 : "${TEST_DATABASE_URL:?Set TEST_DATABASE_URL to a disposable PostgreSQL 17 test database}"
-export GO_VERSION=1.26.4 PYTHON_VERSION=3.12.14 SYNAPSE_VERSION=1.166.0 SYNAPSE_IMAGE=ghcr.io/element-hq/synapse:v1.166.0@sha256:a307142714681c1e136c100273019f7e9cbf51068e243674b955f2718b3e1b26
+export GO_VERSION=1.27.4 PYTHON_VERSION=3.12.14 SYNAPSE_VERSION=1.166.0 SYNAPSE_IMAGE=ghcr.io/element-hq/synapse:v1.166.0@sha256:a307142714681c1e136c100273019f7e9cbf51068e243674b955f2718b3e1b26
 workspace="$PWD"
 work_dir="$(mktemp -d)"
 trap 'rm -rf -- "$work_dir"' EXIT

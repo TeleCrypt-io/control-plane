@@ -678,7 +678,7 @@ func (s *session) pollDeviceToken(ctx context.Context, clientID string, device *
 			continue
 		}
 		rawBody, readErr, closeErr := httpdiag.ReadAndCloseBytes(resp.Body)
-		responseDiagnostic := httpdiag.NewResponseError("MAS token response", resp.StatusCode, string(rawBody), readErr, closeErr)
+		responseDiagnostic := httpdiag.NewResponseError("MAS token response", resp.StatusCode, "", readErr, closeErr)
 		if readErr != nil || closeErr != nil {
 			return nil, registrationfailure.Wrap(registrationfailure.StageDeviceToken, registrationfailure.Protocol(responseDiagnostic))
 		}
@@ -688,7 +688,7 @@ func (s *session) pollDeviceToken(ctx context.Context, clientID string, device *
 			ExpiresIn    int    `json:"expires_in"`
 			Error        string `json:"error"`
 		}
-		if decodeErr := jsonbody.Decode(bytes.NewReader(rawBody), &out); decodeErr != nil {
+		if decodeErr := json.Unmarshal(rawBody, &out); decodeErr != nil {
 			return nil, registrationfailure.Wrap(registrationfailure.StageDeviceToken, registrationfailure.Protocol(errors.Join(responseDiagnostic, httpdiag.WrapCause("decode token response failed", decodeErr))))
 		}
 		if resp.StatusCode == http.StatusOK {
@@ -714,8 +714,8 @@ func (s *session) pollDeviceToken(ctx context.Context, clientID string, device *
 }
 
 func readAndCloseMASResponse(status int, body io.ReadCloser) (diagnostic error, readErr, closeErr error) {
-	bodyText, readErr, closeErr := httpdiag.ReadAndClose(body)
-	diagnostic = httpdiag.NewResponseError("MAS retry response", status, bodyText, readErr, closeErr)
+	_, readErr, closeErr = httpdiag.ReadAndClose(body)
+	diagnostic = httpdiag.NewResponseError("MAS retry response", status, "", readErr, closeErr)
 	return diagnostic, readErr, closeErr
 }
 

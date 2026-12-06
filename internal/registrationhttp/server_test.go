@@ -25,7 +25,7 @@ type fakeProvisioner struct {
 	waitForCancellation bool
 }
 
-func TestHandleRegistrationLogsRawErrorAndReturnsGenericResponse(t *testing.T) {
+func TestHandleRegistrationOmitsRawErrorAndReturnsGenericResponse(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
@@ -34,8 +34,8 @@ func TestHandleRegistrationLogsRawErrorAndReturnsGenericResponse(t *testing.T) {
 	s := New(&fakeProvisioner{err: registrationfailure.WithKind(registrationfailure.StageDeviceConsent, registrationfailure.KindUpstream, errors.New(secret+" tail"))}, "https://telecrypt.io/plan/overview")
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, httptest.NewRequest("POST", "/register", nil))
-	if !strings.Contains(logs.String(), secret+" tail") {
-		t.Fatalf("provisioning log omitted complete raw diagnostic: %s", logs.String())
+	if strings.Contains(logs.String(), secret) {
+		t.Fatalf("provisioning log leaked credentials: %s", logs.String())
 	}
 	if got, want := w.Header().Get(registrationErrorHeader), "device_consent/upstream"; got != want {
 		t.Fatalf("registration error header = %q, want %q", got, want)

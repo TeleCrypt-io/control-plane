@@ -26,7 +26,6 @@ type Config struct {
 	MASClientID        string
 	MASClientSecret    string
 	PlanSessionKey     string
-	BillingLinks       []BillingLink
 	BillingPortalURL   string
 }
 
@@ -54,6 +53,7 @@ func NewServer(cfg Config, cashier CashierClient) *Server {
 	s.mux.HandleFunc("GET /plan/login", s.handleLogin)
 	s.mux.HandleFunc("POST /plan/logout", s.handleLogout)
 	s.mux.HandleFunc("GET /plan/callback", s.handleCallback)
+	s.mux.Handle("POST /plan/checkout", s.requireBrowserSession(http.HandlerFunc(s.handleCheckout)))
 	s.mux.Handle("POST /plan/members/add", s.requireBrowserSession(http.HandlerFunc(s.handleAddMember)))
 	s.mux.Handle("POST /plan/members/leave", s.requireBrowserSession(http.HandlerFunc(s.handleLeaveTeam)))
 	s.mux.Handle("POST /plan/members/{mxid}/remove", s.requireBrowserSession(http.HandlerFunc(s.handleRemoveMember)))
@@ -65,6 +65,9 @@ func NewServer(cfg Config, cashier CashierClient) *Server {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", planContentSecurityPolicy)
+	if _, err := r.Cookie("tc_plan_session"); err == nil && strings.HasPrefix(r.URL.Path, "/plan/") {
+		clearRootSession(w)
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -145,7 +148,7 @@ func (s *Server) handlePlan(w http.ResponseWriter, r *http.Request) {
 				data.BillingPortalURL = s.cfg.BillingPortalURL
 			}
 			if !state.Plan.HasManageableSubscription {
-				data.BillingLinks = billingLinksForPrincipal(s.cfg.BillingLinks, mxid)
+				data.CheckoutPlans = []CheckoutPlan{{"team", "Team"}, {"business", "Business"}, {"business_plus", "Business+"}, {"max", "Max"}}
 			}
 		}
 	}
@@ -202,7 +205,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	// Do not let a stale or malformed callback from another tab erase a newer login attempt.
 	// Once the callback proves ownership of the current state cookie, all later failures consume
 	// that attempt's transient state.
-	defer clearOAuthCookies(w)
+	clearOAuthCookies(w)
 	if err := readOAuthIntent(r); err != nil {
 		http.Error(w, "invalid oauth session", http.StatusBadRequest)
 		return
@@ -524,31 +527,38 @@ type pageData struct {
 	MXID, RegisterURL  string
 	Plan               *Plan
 	Members            []Member
-	BillingLinks       []BillingLink
+	CheckoutPlans      []CheckoutPlan
 	BillingPortalURL   string
 	IsBillingOwner     bool
 	MemberExcess       int
 }
 
-// billingLinksForPrincipal keeps checkout links static while carrying the
-// authenticated sponsor identity as Dodo metadata. Cashier learns ownership
-// only from the signed webhook that returns that metadata.
-func billingLinksForPrincipal(links []BillingLink, mxid string) []BillingLink {
-	result := append([]BillingLink(nil), links...)
-	if mxid == "" {
-		return result
+func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var request CheckoutRequest
+	if err := decodePlanJSON(w, r, &request); err != nil {
+		http.Error(w, "invalid checkout request", http.StatusBadRequest)
+		return
 	}
-	for i := range result {
-		parsed, err := url.Parse(result[i].URL)
-		if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-			continue
+	principal, _ := principalFromContext(r.Context())
+	client, err := s.client()
+	if err != nil {
+		http.Error(w, "Billing is temporarily unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	link, err := client.CreateCheckout(r.Context(), principal, request)
+	if err != nil {
+		var upstream *CashierError
+		if errors.As(err, &upstream) && (upstream.StatusCode == 400 || upstream.StatusCode == 409 || upstream.StatusCode == 410) {
+			http.Error(w, "Checkout unavailable for this account or billing details", upstream.StatusCode)
+			return
 		}
-		query := parsed.Query()
-		query.Set("metadata_owner_mxid", mxid)
-		parsed.RawQuery = query.Encode()
-		result[i].URL = parsed.String()
+		http.Error(w, "Billing is temporarily unavailable", http.StatusServiceUnavailable)
+		return
 	}
-	return result
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"payment_link": link})
 }
 
 func (s *Server) sessionMXID(r *http.Request) (string, error) {

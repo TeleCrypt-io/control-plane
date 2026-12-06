@@ -16,8 +16,9 @@ import (
 )
 
 type Config struct {
-	ServerName    string
-	OperatorEmail string
+	ServerName     string
+	OperatorEmail  string
+	ProtectedMXIDs []string
 }
 
 type masAdminClient interface {
@@ -91,7 +92,7 @@ func (s *Sweeper) sweepAuthoritativeLifecycle(ctx context.Context, users []masad
 	var failures error
 	for _, snapshot := range users {
 		mxid := s.mxid(snapshot.Username)
-		if mxid == "" || snapshot.DeactivatedAt != nil {
+		if mxid == "" || snapshot.DeactivatedAt != nil || s.protected(mxid) {
 			continue
 		}
 		if err := s.cashier.SyncLifecycleAccount(ctx, mxid, snapshot.CreatedAt); err != nil {
@@ -118,6 +119,9 @@ func (s *Sweeper) sweepAuthoritativeLifecycle(ctx context.Context, users []masad
 }
 
 func (s *Sweeper) executeLifecycleAction(ctx context.Context, action LifecycleAction, users map[string]masadmin.User) error {
+	if s.protected(action.MXID) {
+		return nil
+	}
 	switch action.Action {
 	case "suspend":
 		_, err := s.cashier.ExecuteSuspension(ctx, action.MXID)
@@ -362,4 +366,14 @@ func validEventID(value string) bool {
 		}
 	}
 	return true
+}
+
+// Managed identities are configured by exact environment MXID, independent of billing state.
+func (s *Sweeper) protected(mxid string) bool {
+	for _, protected := range s.cfg.ProtectedMXIDs {
+		if mxid == protected {
+			return true
+		}
+	}
+	return false
 }

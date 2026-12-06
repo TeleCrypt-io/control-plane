@@ -72,9 +72,9 @@
               <p>Open the hosted billing portal to manage your subscription or view billing history.</p>
               <a class="btn" href="{{.BillingPortalURL}}" target="_blank" rel="noopener noreferrer">Open billing portal</a>
               {{end}}
-              {{if .BillingLinks}}
+              {{if .CheckoutPlans}}
               <p>Choose a fixed plan:</p>
-              {{range .BillingLinks}}<a class="btn btn-primary" href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.DisplayName}}</a>{{end}}
+              {{template "checkout" .}}
               {{end}}
             </div>
           </section>
@@ -115,7 +115,7 @@
             <p>Select a fixed plan, then attach the Matrix accounts you want covered.</p>
             <div class="actions billing-links">
               {{if .IsBillingOwner}}
-              {{range .BillingLinks}}<a class="btn btn-primary" href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.DisplayName}}</a>{{end}}
+              {{template "checkout" .}}
               {{end}}
             </div>
         </section>
@@ -125,3 +125,12 @@
     </div>
   </body>
 </html>
+
+{{define "checkout"}}
+<form data-checkout>
+ <label>Billing email <input name="email" type="email" autocomplete="email" required maxlength="254"></label>
+ <label>Billing country (two-letter code) <input name="country" autocomplete="country" required pattern="[A-Za-z]{2}" maxlength="2" placeholder="US"></label>
+ <label>Plan <select name="tier">{{range .CheckoutPlans}}<option value="{{.Tier}}">{{.DisplayName}}</option>{{end}}</select></label>
+ <button class="btn btn-primary" type="submit">Continue to payment</button>
+</form>
+{{end}}

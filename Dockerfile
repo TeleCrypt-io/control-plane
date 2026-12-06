@@ -1,5 +1,5 @@
 # Exact version tag by operator policy; upgrade deliberately after validation.
-FROM golang:1.26.4-alpine AS controlplane-build
+FROM golang:1.27.4-alpine AS controlplane-build
 
 # Janitor's SMTP STARTTLS client verifies the mail server certificate.
 RUN apk add --no-cache ca-certificates

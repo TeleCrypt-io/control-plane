@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	sessionCookieName = "tc_plan_session"
+	sessionCookieName = "tc_plan_session_v3"
 	oauthStateCookie  = "tc_plan_oauth_state"
 	oauthPKCECookie   = "tc_plan_oauth_pkce"
 	oauthIntentCookie = "tc_plan_oauth_intent"
@@ -37,7 +37,8 @@ func (s *Session) Set(w http.ResponseWriter, refreshToken string) {
 	exp := time.Now().Add(7 * 24 * time.Hour)
 	payload := fmt.Sprintf("v2|%s|%d", refreshToken, exp.Unix())
 	value := base64.RawURLEncoding.EncodeToString([]byte(payload + "|" + s.sign(payload)))
-	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: value, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: int((7 * 24 * time.Hour).Seconds())})
+	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: value, Path: "/plan", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: int((7 * 24 * time.Hour).Seconds())})
+	clearRootSession(w)
 }
 
 func (s *Session) Token(r *http.Request) (string, error) {
@@ -122,5 +123,10 @@ func clearOAuthCookies(w http.ResponseWriter) {
 }
 
 func (s *Session) Clear(w http.ResponseWriter) {
-	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Path: "/", MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Path: "/plan", MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+	clearRootSession(w)
+}
+
+func clearRootSession(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{Name: "tc_plan_session", Path: "/", MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
 }

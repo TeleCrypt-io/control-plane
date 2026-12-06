@@ -73,11 +73,13 @@ type PlanState struct {
 	Members []Member `json:"members"`
 }
 
-// BillingLink is a configured public static checkout link for one fixed tier.
-// Plan never creates provider sessions or sends provider API requests.
-type BillingLink struct {
-	DisplayName string
-	URL         string
+// CheckoutPlan is one of Cashier's fixed paid tiers.
+type CheckoutPlan struct{ Tier, DisplayName string }
+
+type CheckoutRequest struct {
+	Tier    string `json:"tier"`
+	Email   string `json:"email"`
+	Country string `json:"country"`
 }
 
 // CashierClient is the complete public-Plan-to-private-Cashier contract. It intentionally
@@ -88,6 +90,7 @@ type BillingLink struct {
 // Implementations must use the shared pod's private connection. Cashier derives ownership from
 // the authenticated principal and ordinary database constraints make repeated commands harmless.
 type CashierClient interface {
+	CreateCheckout(context.Context, Principal, CheckoutRequest) (string, error)
 	PlanState(ctx context.Context, principal Principal) (PlanState, error)
 	AttachMember(ctx context.Context, principal Principal, mxid string) error
 	// RemoveMember detaches a target for an owner.

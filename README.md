@@ -12,15 +12,22 @@ Plan uses ordinary MAS OIDC and its own bearer credential for the private Cashie
 secure HttpOnly cookie holds the MAS refresh token for at most seven days. Every protected request
 introspects that token with Plan's ordinary client credentials; same-origin `POST /plan/logout`
 revokes it before clearing the cookie. MAS outages prevent management actions and allow retries.
-Previous identity-only cookies require a fresh login. Plan
+The session and transient OAuth cookies use `Path=/plan`. The former root-scoped session cookie
+is deleted on Plan visits and login/logout; upgrading requires one fresh login. OAuth callback
+cleanup is sent before the response body. MAS introspection and revocation use the same code in
+Stage and Production; configure the ordinary Plan client and private MAS routes in both. Plan
 has no MAS-admin or Synapse-admin credential, and exposes team membership, fixed plan state and
 billing links only. Plan, Janitor, and Synapse receive distinct Cashier credentials; each process
 must receive only its own credential.
 Sponsor account lock and unlock actions are not part of Plan.
-The four fixed checkout links and permanent billing portal URL are supplied through
-`PLAN_BILLING_LINK_TEAM`, `PLAN_BILLING_LINK_BUSINESS`, `PLAN_BILLING_LINK_BUSINESS_PLUS`,
-`PLAN_BILLING_LINK_MAX`, and `PLAN_BILLING_PORTAL_URL`; Plan renders them as ordinary HTTPS links and
-never creates provider sessions.
+Plan posts the selected fixed tier, billing email and billing country to Cashier's authenticated
+`POST /internal/cashier/checkout` endpoint. Cashier creates the Dodo subscription, commits the
+buyer binding and only then returns its payment link. Plan holds no Dodo API key and no longer
+reads `PLAN_BILLING_LINK_*`. Keep `PLAN_BILLING_PORTAL_URL` for existing billing management.
+Deploy this image with Cashier 0.4.46 or later; the checkout contract and provider configuration
+are documented in Cashier's README. Repeating the same pending tier resumes its committed link;
+a competing tier or manageable subscription is rejected by Cashier.
+
 Attached members have a self-service `/plan/members/leave` action. Plan verifies the caller is
 present in Cashier's membership view and reuses the member-removal command;
 Cashier is responsible for allowing only the caller's own membership and for enforcing that the
@@ -34,6 +41,17 @@ reconcile stored bytes against complete Synapse media inventories. Cashier owns 
 and quota projections; missed notifications recover on the next successful daily run, normally
 within 24 hours. Account failures do not stop independent maintenance; any unfinished work fails
 the run and retains its diagnostics.
+
+Set `JANITOR_PROTECTED_MXIDS` to a comma-separated list of exact local managed identities in each
+environment, including any user-backed Cashier administrator and LiveKit/appservice identities
+that MAS enumerates. These accounts are skipped during lifecycle synchronization and before every
+queued suspension, removal start and removal retry, including rows scheduled before the upgrade.
+The list uses stable identities, not billing status or name-prefix guesses. Machine-only OAuth
+clients do not appear in MAS user enumeration. List every managed user before enabling the sweep;
+Janitor does not infer that an ordinary unpaid account is a service principal.
+
+Registration logs only its finite failure code and safe upstream operation/status. Token-response
+bodies and decoder body diagnostics never enter its service log.
 
 Cashier owns the lifecycle timestamps and exposes only due actions and narrow command functions
 to Janitor. The approved lifecycle rule is suspension after 48 hours for never-paid new accounts,
@@ -97,7 +115,7 @@ then creates a GitHub release containing the tested policy wheel and an image
 digest binding. The workflow verifies the wheel checksum, tag object, and
 source commit and serializes publication for each tag.
 
-The checks can also run locally with `scripts/check.sh`. Install Go 1.26.4,
+The checks can also run locally with `scripts/check.sh`. Install Go 1.27.4,
 Python 3.12.14, and Docker; set `TEST_DATABASE_URL` to a disposable PostgreSQL
 17 database. The script runs Go tests and vet, builds the policy wheel using
 hash-pinned test requirements, then pulls the pinned Synapse image and tests
