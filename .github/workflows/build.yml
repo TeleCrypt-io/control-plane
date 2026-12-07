@@ -26,7 +26,7 @@ jobs:
           POSTGRES_USER: telecrypt_test
           POSTGRES_PASSWORD: telecrypt_test
           POSTGRES_DB: telecrypt_test
-          POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256 --auth-host=scram-sha-256
+          POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256 --auth-host=scram-sha-256 --locale=C --encoding=UTF8
         ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -U telecrypt_test -d telecrypt_test"
@@ -93,6 +93,13 @@ jobs:
           subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-index', '--no-deps', '--target', site.getsitepackages()[0], str(wheel)], check=True)
           subprocess.run([sys.executable, '/work/test_tc_controller.py'], check=True)
           PY
+      - name: Test installed policy with PostgreSQL
+        run: |
+          timeout --signal=TERM --kill-after=5s 120s docker run --rm --network host --user 0:0 \
+            --env PIP_ROOT_USER_ACTION=ignore --env TC_TEST_POSTGRES=1 \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/dist/tc-controller,dst=/wheel,readonly" \
+            --entrypoint sh "$SYNAPSE_IMAGE" -c \
+            'python -m pip install --no-index --no-deps /wheel/*.whl && python -m tc_controller.test_tc_controller'
       - name: Check tested wheel
         run: |
           set -euo pipefail

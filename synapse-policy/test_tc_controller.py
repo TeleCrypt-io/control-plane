@@ -1,7 +1,8 @@
 """Installed-wheel behavioral tests against REAL pinned stock Synapse.
 
 Uses a real HomeServer, ModuleApi, callback dispatchers, SQLite event/media store,
-MediaRepository and local HTTP Cashier fixture. Only failure injection is mocked.
+MediaRepository and local HTTP Cashier fixture. PostgreSQL uses a disposable
+database when TC_TEST_POSTGRES=1. Only failure injection is mocked.
 Run inside the pinned upstream image; no Synapse fork or test dependency needed.
 """
 
@@ -86,12 +87,29 @@ class Fixture:
     def __init__(self, reactor):
         self.reactor = reactor
         self.root = pathlib.Path(tempfile.mkdtemp(prefix="tc-stock-"))
+        self.pg_database = None
+        if os.environ.get("TC_TEST_POSTGRES"):
+            from psycopg2 import sql
+            self.pg_database = self.root.name.replace("-", "_")
+            connection = self.pg_connection()
+            try:
+                connection.cursor().execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(self.pg_database)))
+            finally:
+                connection.close()
         self.cashier = Cashier()
         self.listener = reactor.listenTCP(0, Site(self.cashier), interface="127.0.0.1")
         self.module_config = {
             "cashier_internal_url": f"http://127.0.0.1:{self.listener.getHost().port}",
-            "pending_deletion_journal_path": str(self.root / "pending.jsonl"),
         }
+
+    def pg_connection(self):
+        import psycopg2
+        connection = psycopg2.connect(
+            host="127.0.0.1", port=int(os.environ.get("TC_TEST_POSTGRES_PORT", "5432")),
+            dbname="telecrypt_test", user="telecrypt_test", password="telecrypt_test",
+        )
+        connection.autocommit = True
+        return connection
 
     def start(self, retry_interval_ms=None):
         root = str(self.root)
@@ -106,6 +124,12 @@ class Fixture:
             "rc_admin_redaction": {"per_second": 0, "burst_count": 1000},
             "rc_joins": {"local": {"per_second": 0, "burst_count": 1000}},
         }
+        if os.environ.get("TC_TEST_POSTGRES"):
+            data["database"] = {"name": "psycopg2", "args": {
+                "host": "127.0.0.1", "port": int(os.environ.get("TC_TEST_POSTGRES_PORT", "5432")),
+                "database": self.pg_database, "user": "telecrypt_test", "password": "telecrypt_test",
+                "cp_min": 1, "cp_max": 5,
+            }}
         config.generate_missing_files(data, root)
         config.parse_config_dict(data, root, root)
         self.hs = create_homeserver(config, self.reactor)
@@ -156,6 +180,7 @@ class Fixture:
         }, redacts=target.event_id)
 
     async def idle_deletions(self):
+        await self.clock.sleep(Duration(seconds=0.1))
         await self.wait(lambda: not self.module._deleting)
 
     def thumbnail(self, media_id):
@@ -195,7 +220,7 @@ async def test_01_native_registration_and_configuration(f):
                 pass
             else:
                 raise AssertionError("Invalid credential accepted")
-    for key, value in (("cashier_internal_url", "ftp://cashier"), ("pending_deletion_journal_path", "relative")):
+    for key, value in (("cashier_internal_url", "ftp://cashier"),):
         with patch.dict(os.environ, {"CASHIER_SYNAPSE_TOKEN": TOKEN}, clear=True):
             try:
                 TcController({**f.module_config, key: value}, f.api)
@@ -322,8 +347,7 @@ async def test_06_owner_redaction_physically_deletes_then_accounts(f):
     assert await f.store.get_local_media(media_id) is None
     assert not pathlib.Path(f.repo.filepaths.local_media_filepath(media_id)).exists()
     assert not thumbnail.exists()
-    assert not f.module._pending
-    # Duplicate delivery is harmless once metadata and the durable intent are gone.
+    # Duplicate delivery is harmless once metadata is gone.
     await f.module.on_new_event(redaction, {})
     assert f.cashier.deletes(media_id) == [{"media_id": media_id}]
 
@@ -343,7 +367,10 @@ async def test_07_admin_redaction_cannot_delete_another_upload(f):
     assert await f.store.get_local_media(media_id) is not None
     assert pathlib.Path(f.repo.filepaths.local_media_filepath(media_id)).exists()
     assert not f.cashier.deletes(media_id)
-    assert not f.module._pending
+    await f.module.sweep_redactions()
+    assert await f.store.get_local_media(media_id) is not None
+    assert pathlib.Path(f.repo.filepaths.local_media_filepath(media_id)).exists()
+    assert not f.cashier.deletes(media_id)
 
 
 async def test_08_invalid_ids_url_previews_and_cross_room_are_rejected(f):
@@ -367,17 +394,20 @@ async def test_08_invalid_ids_url_previews_and_cross_room_are_rejected(f):
     await f.module.on_new_event(bogus, {})
     remote = make_event_from_dict({**event_dict, "room_id": room, "sender": "@remote:elsewhere"}, RoomVersions.V11)
     await f.module.on_new_event(remote, {})
+    soft_failed = make_event_from_dict({**event_dict, "room_id": room}, RoomVersions.V11)
+    soft_failed.internal_metadata.soft_failed = True
+    await f.module.on_new_event(soft_failed, {})
     assert await f.store.get_local_media(media_id) is not None
     assert await f.store.get_local_media(preview) is not None
     assert not f.cashier.deletes(media_id) and not f.cashier.deletes(preview)
-    assert not f.module._pending
 
 
-async def test_09_disk_failure_retains_journal_before_cashier(f):
+async def test_09_disk_failure_retries_from_persisted_redaction(f):
     room = await f.room()
     media_id = await f.upload()
     target = await f.send(room)
     original = pathlib.Path(f.repo.filepaths.local_media_filepath(media_id))
+    thumbnail = f.thumbnail(media_id)
     real_remove = os.remove
 
     def fail_original(path, *args, **kwargs):
@@ -387,59 +417,32 @@ async def test_09_disk_failure_retains_journal_before_cashier(f):
 
     with patch("synapse.media.media_repository.os.remove", side_effect=fail_original):
         await f.redact(room, target, media_id)
-        await f.wait(lambda: bool(f.module._pending))
         await f.idle_deletions()
+        await f.module.sweep_redactions()
     assert original.exists() and await f.store.get_local_media(media_id) is not None
     assert not f.cashier.deletes(media_id)
-    await f.module.retry_pending_deletions()
-    assert not original.exists() and not f.module._pending
-    assert f.cashier.deletes(media_id)
+    await f.module.sweep_redactions()
+    assert not original.exists() and not thumbnail.exists()
+    assert await f.store.get_local_media(media_id) is None
+    assert f.cashier.deletes(media_id) == [{"media_id": media_id}]
 
 
-async def test_10_thumbnail_suppression_and_cashier_outage_survive_restart(f):
+async def test_10_cashier_outage_uses_inventory_reconciliation(f):
     room = await f.room()
     media_id = await f.upload()
     target = await f.send(room)
-    thumbnail = f.thumbnail(media_id)
-    real_rmtree = shutil.rmtree
-
-    def fail_thumbnail(path, *args, **kwargs):
-        if pathlib.Path(path) == thumbnail:
-            return  # Exactly the upstream ignore_errors=True outcome.
-        return real_rmtree(path, *args, **kwargs)
-
-    with patch("synapse.media.media_repository.shutil.rmtree", side_effect=fail_thumbnail):
-        redaction = await f.redact(room, target, media_id)
-        await f.wait(lambda: bool(f.module._pending))
-        await f.idle_deletions()
-    assert thumbnail.exists()
-    assert await f.store.get_local_media(media_id) is None
-    assert not f.cashier.deletes(media_id)
-    journal = pathlib.Path(f.module_config["pending_deletion_journal_path"])
-    assert json.loads(journal.read_text()) == [redaction.event_id, media_id]
-    assert journal.stat().st_mode & 0o777 == 0o600
-    # A missing/offline media tree must not count as physical deletion.
-    content_root = pathlib.Path(f.repo.primary_base_path) / "local_content"
-    content_root.rename(content_root.with_name("offline_content"))
-    await f.module.retry_pending_deletions()
-    assert not f.cashier.deletes(media_id) and f.module._pending
-    content_root.with_name("offline_content").rename(content_root)
     f.cashier.fail_delete = True
-    await f.module.retry_pending_deletions()
-    assert not thumbnail.exists()
-    assert f.cashier.deletes(media_id) and f.module._pending
-    assert journal.read_text().strip()
-    # Real HomeServer restart; no original media metadata remains. Startup recovery
-    # reconstructs intent ONLY from the opaque IDs and the persisted event store.
-    await f.hs.shutdown()
-    f.cashier.fail_delete = False
-    f.start()
-    assert f.module._pending == {(redaction.event_id, media_id)}
-    await f.wait(lambda: not f.module._pending, seconds=7)
-    assert journal.read_text() == ""
-    assert len(f.cashier.deletes(media_id)) == 2
-    await f.module.retry_pending_deletions()
-    assert len(f.cashier.deletes(media_id)) == 2
+    try:
+        await f.redact(room, target, media_id)
+        await f.wait(lambda: bool(f.cashier.deletes(media_id)))
+        await f.idle_deletions()
+    finally:
+        f.cashier.fail_delete = False
+    assert await f.store.get_local_media(media_id) is None
+    assert not pathlib.Path(f.repo.filepaths.local_media_filepath(media_id)).exists()
+    await f.module.sweep_redactions()
+    # Gone media is handled by Janitor's full inventory, without repeated webhooks.
+    assert f.cashier.deletes(media_id) == [{"media_id": media_id}]
 
 
 async def test_11_real_http_upload_gating_and_async_upload(f):
@@ -483,23 +486,68 @@ async def test_11_real_http_upload_gating_and_async_upload(f):
         await listener.stopListening()
 
 
-async def test_12_native_nightly_loop_recovers_without_manual_sweep(f):
+async def test_12_startup_recovers_crash_before_callback(f):
     room = await f.room()
     media_id = await f.upload()
     target = await f.send(room)
-    f.cashier.fail_delete = True
-    await f.redact(room, target, media_id)
-    await f.wait(lambda: bool(f.module._pending))
-    await f.idle_deletions()
+    thumbnail = f.thumbnail(media_id)
+    # Persist a real, authorized event but simulate death before callback delivery.
+    with patch.object(f.callbacks.third_party_event_rules, "_on_new_event_callbacks", []):
+        redaction = await f.redact(room, target, media_id)
+        await f.idle_deletions()
+    assert await f.store.get_event(redaction.event_id) is not None
+    assert await f.store.get_local_media(media_id) is not None
+    assert not f.cashier.deletes(media_id)
     await f.hs.shutdown()
-    # Compress only the interval; use the real ModuleApi scheduler and real store.
-    # Completion before five seconds distinguishes this from the startup sweep.
-    f.start(retry_interval_ms=500)
-    assert f.module._pending
-    f.cashier.fail_delete = False
-    await f.wait(lambda: not f.module._pending, seconds=3)
+    f.start()
+    await f.wait(lambda: bool(f.cashier.deletes(media_id)), seconds=8)
+    await f.idle_deletions()
+    assert await f.store.get_local_media(media_id) is None
     assert not pathlib.Path(f.repo.filepaths.local_media_filepath(media_id)).exists()
-    assert pathlib.Path(f.module_config["pending_deletion_journal_path"]).read_text() == ""
+    assert not thumbnail.exists()
+
+
+async def test_13_native_nightly_loop_recovers_without_manual_sweep(f):
+    await f.hs.shutdown()
+    # The real native scheduler runs before the five-second startup pass.
+    f.start(retry_interval_ms=500)
+    room = await f.room()
+    media_id = await f.upload()
+    target = await f.send(room)
+    thumbnail = f.thumbnail(media_id)
+    with patch.object(f.callbacks.third_party_event_rules, "_on_new_event_callbacks", []):
+        await f.redact(room, target, media_id)
+        await f.idle_deletions()
+    await f.wait(lambda: bool(f.cashier.deletes(media_id)), seconds=3)
+    await f.idle_deletions()
+    assert await f.store.get_local_media(media_id) is None
+    assert not pathlib.Path(f.repo.filepaths.local_media_filepath(media_id)).exists()
+    assert not thumbnail.exists()
+
+
+async def test_14_missing_uploader_metadata_does_not_authorize_foreign_cleanup(f):
+    room = await f.room(OTHER)
+    target = await f.send(room, OTHER)
+    media_id = await f.upload(OWNER)
+    thumbnail = f.thumbnail(media_id)
+    # Model an orphan whose uploader row was already lost by stock deletion.
+    # A room admin can claim its ID on a redaction of their own event, but that
+    # proves no ownership of the orphan bytes and must never authorize cleanup.
+    await f.store.delete_remote_media("test", media_id)
+    await f.redact(room, target, media_id, user=OTHER)
+    await f.idle_deletions()
+    await f.module.sweep_redactions()
+    assert pathlib.Path(f.repo.filepaths.local_media_filepath(media_id)).exists()
+    assert thumbnail.exists()
+    assert not f.cashier.deletes(media_id)
+
+
+async def test_15_no_journal_or_cursor_file(f):
+    # Module config contains no writable path; only Synapse itself writes files.
+    assert set(f.module_config) == {"cashier_internal_url"}
+    assert {p.name for p in f.root.iterdir()} <= {
+        "signing.key", "test.db", "test.db-wal", "test.db-shm", "media",
+    }
 
 
 async def main(reactor):
@@ -527,6 +575,13 @@ async def main(reactor):
         await f.hs.shutdown()
         await f.listener.stopListening()
         shutil.rmtree(f.root)
+        if f.pg_database:
+            from psycopg2 import sql
+            connection = f.pg_connection()
+            try:
+                connection.cursor().execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(f.pg_database)))
+            finally:
+                connection.close()
     print(f"Stock Synapse {synapse.__version__}: {len(tests) - failures}/{len(tests)} behavioral tests passed", flush=True)
     if failures:
         raise RuntimeError(f"{failures} behavioral tests failed")

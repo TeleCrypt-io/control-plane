@@ -82,13 +82,18 @@ URL-preview cache IDs, remote media and paths are excluded. The redaction sender
 the attachment-event sender and the local media uploader. Room administration alone grants
 no right to delete another user's bytes.
 
-Verified deletion intents persist as opaque redaction-event/media-ID pairs in a local journal;
-no filenames, room names or user IDs are written there. The policy uses stock Synapse's
-`MediaRepository.delete_local_media_ids` and verifies that the original, thumbnail directory
-and metadata are absent before notifying Cashier. Failed disk cleanup or Cashier acknowledgement
-keeps the journal entry for retry. Recovery runs shortly after startup and every 24 hours
-through Synapse's native background scheduler. Journal entries disappear only after both
-physical deletion and Cashier acknowledgement.
+Deletion runs immediately in a background task and recovers shortly after startup and
+nightly through Synapse's native background scheduler. The sweep reads persisted
+`m.room.redaction` events carrying `io.telecrypt.media_id` from Synapse's own event store,
+using the same query on SQLite and PostgreSQL. There is no separate journal, cursor or
+module-owned persistent file. Every deletion rechecks the local sender, target room and
+sender, and uploader metadata before calling stock `MediaRepository.delete_local_media_ids`.
+The original, thumbnail directory and metadata must be absent before notifying Cashier.
+Uploader metadata is required: sender/target matching alone cannot authorize orphan-file
+cleanup after the uploader row has disappeared. Thumbnail-error handling remains under
+review before release; this checkpoint is not a publishable release.
+If Cashier is unavailable after deletion, Janitor's nightly full media-inventory
+reconciliation repairs the accounting from Synapse's remaining media inventory.
 
 ## Private service endpoints
 
@@ -97,9 +102,9 @@ Janitor requires `MAS_ADMIN_URL` and `SYNAPSE_ADMIN_URL`. Plan requires
 credentials. Configure these URLs to the Matrix host's private ingress. The Synapse
 module requires `cashier_internal_url` in its module configuration, pointing to
 Cashier's private ingress. Configure `modules[].module` as `tc_controller.TcController`,
-with `cashier_internal_url` and `pending_deletion_journal_path` under `modules[].config`.
-The journal defaults to `/staging/tc_pending_deletions.jsonl`; its parent directory must
-already exist on durable local storage writable by Synapse. Set `max_upload_size: 128M`
+with only `cashier_internal_url` under `modules[].config`. When upgrading, remove
+`pending_deletion_journal_path` from that block in the `infra-salt` homeserver template;
+no module-owned journal directory is required. Set `max_upload_size: 128M`
 in `homeserver.yaml` as well. Synapse receives only `CASHIER_SYNAPSE_TOKEN` (64 lowercase
 hexadecimal characters), never the Plan or Janitor credentials.
 Per-service bearer credentials remain distinct.
@@ -119,7 +124,8 @@ The checks can also run locally with `scripts/check.sh`. Install Go 1.27.4,
 Python 3.12.14, and Docker; set `TEST_DATABASE_URL` to a disposable PostgreSQL
 17 database. The script runs Go tests and vet, builds the policy wheel using
 hash-pinned test requirements, then pulls the pinned Synapse image and tests
-the wheel inside it. Generated wheel output stays in `dist/tc-controller`.
+the wheel inside it against SQLite and a disposable PostgreSQL database
+(using the test server credentials and creating/removing its own database). Generated wheel output stays in `dist/tc-controller`.
 
 Publishing a component release does not deploy or promote an environment.
 Salt Pillar selects the published image for deployment, and Salt SSH pulls it

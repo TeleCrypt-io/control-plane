@@ -45,6 +45,15 @@ subprocess.run([sys.executable, '/work/test_tc_controller.py'], check=True)
 PY
 
 
+# Exercise the same event-store query with production's PostgreSQL engine.
+# Disposable test server credentials match the workflow's PostgreSQL service.
+timeout --signal=TERM --kill-after=5s 120s docker run --rm --network host --user 0:0 \
+  --env PIP_ROOT_USER_ACTION=ignore --env TC_TEST_POSTGRES=1 \
+  --env TC_TEST_POSTGRES_PORT="${TC_TEST_POSTGRES_PORT:-5432}" \
+  --mount "type=bind,src=$workspace/dist/tc-controller,dst=/wheel,readonly" \
+  --entrypoint sh "$SYNAPSE_IMAGE" -c \
+  'python -m pip install --no-index --no-deps /wheel/*.whl && python -m tc_controller.test_tc_controller'
+
 # Check tested wheel
 set -euo pipefail
 shopt -s nullglob
