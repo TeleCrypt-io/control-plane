@@ -427,6 +427,36 @@ async def test_09_disk_failure_retries_from_persisted_redaction(f):
     assert f.cashier.deletes(media_id) == [{"media_id": media_id}]
 
 
+async def test_09_thumbnail_unlink_failure_preserves_uploader_for_retry(f):
+    room = await f.room()
+    media_id = await f.upload()
+    target = await f.send(room)
+    original = pathlib.Path(f.repo.filepaths.local_media_filepath(media_id))
+    thumbnail = f.thumbnail(media_id)
+    real_unlink = os.unlink
+
+    def fail_thumbnail(path, *args, **kwargs):
+        if os.fsdecode(path) == "thumbnail":
+            raise PermissionError("Injected thumbnail unlink failure")
+        return real_unlink(path, *args, **kwargs)
+
+    with patch("shutil.os.unlink", side_effect=fail_thumbnail):
+        await f.redact(room, target, media_id)
+        await f.idle_deletions()
+        await f.module.sweep_redactions()
+        media = await f.store.get_local_media(media_id)
+        assert media is not None and media.user_id == OWNER
+        assert original.exists() and (thumbnail / "thumbnail").exists()
+        assert not f.cashier.deletes(media_id)
+
+    await f.module.sweep_redactions()
+    assert not original.exists() and not thumbnail.exists()
+    assert await f.store.get_local_media(media_id) is None
+    assert f.cashier.deletes(media_id) == [{"media_id": media_id}]
+    await f.module.sweep_redactions()
+    assert f.cashier.deletes(media_id) == [{"media_id": media_id}]
+
+
 async def test_10_cashier_outage_uses_inventory_reconciliation(f):
     room = await f.room()
     media_id = await f.upload()

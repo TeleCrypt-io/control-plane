@@ -87,11 +87,12 @@ nightly through Synapse's native background scheduler. The sweep reads persisted
 `m.room.redaction` events carrying `io.telecrypt.media_id` from Synapse's own event store,
 using the same query on SQLite and PostgreSQL. There is no separate journal, cursor or
 module-owned persistent file. Every deletion rechecks the local sender, target room and
-sender, and uploader metadata before calling stock `MediaRepository.delete_local_media_ids`.
+sender, and uploader metadata. It removes thumbnails with error reporting before
+calling stock `MediaRepository.delete_local_media_ids`, preserving uploader metadata
+for an ownership-verified retry if thumbnail cleanup fails.
 The original, thumbnail directory and metadata must be absent before notifying Cashier.
 Uploader metadata is required: sender/target matching alone cannot authorize orphan-file
-cleanup after the uploader row has disappeared. Thumbnail-error handling remains under
-review before release; this checkpoint is not a publishable release.
+cleanup after the uploader row has disappeared.
 If Cashier is unavailable after deletion, Janitor's nightly full media-inventory
 reconciliation repairs the accounting from Synapse's remaining media inventory.
 

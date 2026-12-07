@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import shutil
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -253,6 +254,12 @@ class TcController:
             root = Path(repo.primary_base_path)
             # An offline media tree must not be mistaken for successful deletion.
             (root / "local_content").stat()
+            # Stock deletion ignores thumbnail errors before removing uploader
+            # metadata. Preserve that ownership evidence until thumbnails are gone.
+            try:
+                shutil.rmtree(repo.filepaths.local_media_thumbnail_dir(media_id))
+            except FileNotFoundError:
+                pass
             await repo.delete_local_media_ids([media_id])
             (root / "local_content").stat()
             for path in (
