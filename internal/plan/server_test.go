@@ -58,7 +58,7 @@ func testServer() *Server {
 		BillingPortalURL:   "https://billing.example/portal",
 	}, nil)
 	srv.oidc.httpClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"active":true,"username":"alice","client_id":"plan","token_type":"refresh_token"}`)), Header: make(http.Header)}, nil
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"active":true,"username":"alice","client_id":"plan","token_type":"refresh_token","access_token":"user-token","refresh_token":"mas-refresh"}`)), Header: make(http.Header)}, nil
 	})
 	return srv
 }

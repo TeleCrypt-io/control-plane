@@ -16,7 +16,6 @@ import (
 )
 
 const (
-	planMXIDHeader          = "X-TeleCrypt-MXID"
 	membershipChangedHeader = "X-TeleCrypt-Membership-Changed"
 )
 
@@ -32,19 +31,15 @@ func acceptsCashierStatus(status int, expectedStatuses []int) bool {
 // HTTPCashierClient is the sole Plan-to-Cashier transport. It is deliberately limited to the
 // CashierClient interface, so public Plan code cannot gain Dodo, Synapse, or database access.
 type HTTPCashierClient struct {
-	baseURL      string
-	serviceToken string
-	httpClient   *http.Client
+	baseURL    string
+	httpClient *http.Client
 }
 
-func NewHTTPCashierClient(baseURL, serviceToken string, httpClient *http.Client) (*HTTPCashierClient, error) {
+func NewHTTPCashierClient(baseURL string, httpClient *http.Client) (*HTTPCashierClient, error) {
 	parsedURL, err := url.Parse(baseURL)
 	if err != nil || parsedURL.Scheme != "http" || parsedURL.Host == "" || parsedURL.User != nil ||
 		(parsedURL.Path != "" && parsedURL.Path != "/") || parsedURL.RawQuery != "" || parsedURL.Fragment != "" {
 		return nil, fmt.Errorf("Cashier URL must be an HTTP origin")
-	}
-	if serviceToken == "" {
-		return nil, fmt.Errorf("Cashier Plan service token is required")
 	}
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 15 * time.Second, Transport: noProxyTransport()}
@@ -58,9 +53,8 @@ func NewHTTPCashierClient(baseURL, serviceToken string, httpClient *http.Client)
 	clientCopy.CheckRedirect = rejectRedirects
 	clientCopy.Transport = noProxyRoundTripper(clientCopy.Transport)
 	return &HTTPCashierClient{
-		baseURL:      strings.TrimRight(baseURL, "/"),
-		serviceToken: serviceToken,
-		httpClient:   &clientCopy,
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		httpClient: &clientCopy,
 	}, nil
 }
 
@@ -94,15 +88,14 @@ func (c *HTTPCashierClient) LeaveMember(ctx context.Context, p Principal) error 
 }
 
 func (c *HTTPCashierClient) do(ctx context.Context, principal Principal, method, path string, body []byte, result any, expectedStatuses ...int) (resultErr error) {
-	if principal.MXID == "" {
+	if principal.MXID == "" || principal.AccessToken == "" {
 		return fmt.Errorf("missing Plan principal")
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("create cashier request: %w", err)
 	}
-	req.Header.Set(planMXIDHeader, principal.MXID)
-	req.Header.Set("Authorization", "Bearer "+c.serviceToken)
+	req.Header.Set("Authorization", "Bearer "+principal.AccessToken)
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}

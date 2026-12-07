@@ -73,7 +73,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) requireBrowserSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mxid, err := s.sessionMXID(r)
+		principal, err := s.sessionPrincipal(w, r)
 		if err != nil {
 			s.writeSessionError(w, err)
 			return
@@ -82,7 +82,7 @@ func (s *Server) requireBrowserSession(next http.Handler) http.Handler {
 			http.Error(w, "invalid request origin", http.StatusForbidden)
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalContextKey{}, Principal{MXID: mxid})))
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalContextKey{}, principal)))
 	})
 }
 
@@ -117,7 +117,8 @@ func (s *Server) client() (CashierClient, error) {
 
 func (s *Server) handlePlan(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	mxid, err := s.sessionMXID(r)
+	principal, err := s.sessionPrincipal(w, r)
+	mxid := principal.MXID
 	if err != nil && !errors.Is(err, errUnauthorized) {
 		s.writeSessionError(w, err)
 		return
@@ -135,7 +136,7 @@ func (s *Server) handlePlan(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Plan is temporarily unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		state, err := client.PlanState(r.Context(), Principal{MXID: mxid})
+		state, err := client.PlanState(r.Context(), principal)
 		if err != nil {
 			writeCashierPlanStateError(w, err)
 			return
@@ -559,6 +560,23 @@ func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"payment_link": link})
+}
+
+func (s *Server) sessionPrincipal(w http.ResponseWriter, r *http.Request) (Principal, error) {
+	mxid, err := s.sessionMXID(r)
+	if err != nil {
+		return Principal{}, err
+	}
+	refresh, err := s.session.Token(r)
+	if err != nil {
+		return Principal{}, err
+	}
+	access, rotated, err := s.oidc.Refresh(r.Context(), refresh)
+	if err != nil {
+		return Principal{}, err
+	}
+	s.session.Set(w, rotated)
+	return Principal{MXID: mxid, AccessToken: access}, nil
 }
 
 func (s *Server) sessionMXID(r *http.Request) (string, error) {

@@ -23,7 +23,7 @@ func TestMASSessionLoginRevocationOutageAndLogoutRetry(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/oauth2/token" {
-			fmt.Fprint(w, `{"access_token":"access","refresh_token":"mas-refresh"}`)
+			fmt.Fprint(w, `{"access_token":"user-token","refresh_token":"mas-refresh"}`)
 			return
 		}
 		if err := r.ParseForm(); err != nil {

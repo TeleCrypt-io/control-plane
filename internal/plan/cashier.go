@@ -11,7 +11,8 @@ import (
 // Principal is the authenticated Matrix identity established by Plan's MAS OIDC session.
 // Cashier uses it to authorize the private request against its own team and membership state.
 type Principal struct {
-	MXID string
+	MXID        string
+	AccessToken string
 }
 
 // Plan is the billing-safe subset of a user's plan shown to its administrator. Provider

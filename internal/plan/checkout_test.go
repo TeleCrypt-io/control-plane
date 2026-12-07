@@ -52,7 +52,7 @@ func TestCheckoutAuthenticatesBuyerAndRequiresSameOrigin(t *testing.T) {
 
 func TestCheckoutHTTPClientUsesPrivateAuthenticatedContract(t *testing.T) {
 	cashier := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/internal/cashier/checkout" || r.Method != "POST" || r.Header.Get("Authorization") != "Bearer plan-token" || r.Header.Get(planMXIDHeader) != "@buyer:test" {
+		if r.URL.Path != "/internal/cashier/checkout" || r.Method != "POST" || r.Header.Get("Authorization") != "Bearer user-token" || r.Header.Get("X-TeleCrypt-MXID") != "" {
 			t.Error("incorrect private boundary")
 		}
 		var body CheckoutRequest
@@ -62,11 +62,11 @@ func TestCheckoutHTTPClientUsesPrivateAuthenticatedContract(t *testing.T) {
 		io.WriteString(w, `{"payment_link":"https://checkout.dodopayments.com/payment"}`)
 	}))
 	defer cashier.Close()
-	client, err := NewHTTPCashierClient(cashier.URL, "plan-token", nil)
+	client, err := NewHTTPCashierClient(cashier.URL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	link, err := client.CreateCheckout(t.Context(), Principal{MXID: "@buyer:test"}, CheckoutRequest{Tier: "team", Email: "a@example.org", Country: "US"})
+	link, err := client.CreateCheckout(t.Context(), Principal{MXID: "@buyer:test", AccessToken: "user-token"}, CheckoutRequest{Tier: "team", Email: "a@example.org", Country: "US"})
 	if err != nil || link != "https://checkout.dodopayments.com/payment" {
 		t.Fatalf("checkout=%q error=%v", link, err)
 	}

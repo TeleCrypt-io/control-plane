@@ -67,11 +67,7 @@ type JanitorConfig struct {
 	MASAdminURL          string
 	MASAdminClientID     string
 	MASAdminClientSecret string
-	SynapseAdminURL      string
-	SynapseAdminToken    string
 	CashierToken         string
-	DodoReadOnlyAPIURL   string
-	DodoReadOnlyAPIKey   string
 	ServerName           string
 	OperatorEmail        string
 	SMTPHost             string
@@ -96,19 +92,11 @@ func LoadJanitor() (*JanitorConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	synapseAdminURL, err := loadHTTPServiceURL("SYNAPSE_ADMIN_URL")
-	if err != nil {
-		return nil, err
-	}
 	c := &JanitorConfig{
 		MASAdminURL:          masAdminURL,
 		MASAdminClientID:     os.Getenv("MAS_ADMIN_CLIENT_ID"),
 		MASAdminClientSecret: os.Getenv("MAS_ADMIN_CLIENT_SECRET"),
-		SynapseAdminURL:      synapseAdminURL,
-		SynapseAdminToken:    os.Getenv("SYNAPSE_ADMIN_TOKEN"),
 		CashierToken:         cashierToken,
-		DodoReadOnlyAPIURL:   os.Getenv("DODO_READ_ONLY_API_URL"),
-		DodoReadOnlyAPIKey:   os.Getenv("DODO_READ_ONLY_API_KEY"),
 		ServerName:           serverName,
 		OperatorEmail:        os.Getenv("OPERATOR_EMAIL"),
 		SMTPHost:             os.Getenv("SMTP_HOST"),
@@ -118,7 +106,7 @@ func LoadJanitor() (*JanitorConfig, error) {
 	}
 	required := []envValue{
 		{"MAS_ADMIN_CLIENT_ID", c.MASAdminClientID},
-		{"MAS_ADMIN_CLIENT_SECRET", c.MASAdminClientSecret}, {"SYNAPSE_ADMIN_TOKEN", c.SynapseAdminToken},
+		{"MAS_ADMIN_CLIENT_SECRET", c.MASAdminClientSecret},
 		{"SERVER_NAME", c.ServerName},
 	}
 	if err := requireEnvValues(required, "missing required env vars"); err != nil {
@@ -134,14 +122,6 @@ func LoadJanitor() (*JanitorConfig, error) {
 	}
 	if err := rejectSurroundingWhitespace(optional); err != nil {
 		return nil, err
-	}
-	if c.DodoReadOnlyAPIURL != "" || c.DodoReadOnlyAPIKey != "" {
-		if err := requireEnvValues([]envValue{{"DODO_READ_ONLY_API_URL", c.DodoReadOnlyAPIURL}, {"DODO_READ_ONLY_API_KEY", c.DodoReadOnlyAPIKey}}, "missing required Janitor Dodo read-only env vars"); err != nil {
-			return nil, err
-		}
-		if err := validatePublicHTTPSURL(c.DodoReadOnlyAPIURL, "DODO_READ_ONLY_API_URL"); err != nil {
-			return nil, err
-		}
 	}
 	for _, mxid := range strings.FieldsFunc(os.Getenv("JANITOR_PROTECTED_MXIDS"), func(r rune) bool { return r == ',' }) {
 		mxid = strings.TrimSpace(mxid)
@@ -185,7 +165,6 @@ type PlanConfig struct {
 	MASInternalURL     string
 	PlanPublicURL      string
 	CashierInternalURL string // fixed pod-local endpoint
-	CashierToken       string
 	MASClientID        string
 	MASClientSecret    string
 	PlanSessionKey     string
@@ -200,10 +179,6 @@ func LoadPlan() (*PlanConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	cashierToken, err := loadCashierServiceToken("CASHIER_PLAN_TOKEN")
-	if err != nil {
-		return nil, err
-	}
 	masInternalURL, err := loadHTTPServiceURL("MAS_INTERNAL_URL")
 	if err != nil {
 		return nil, err
@@ -214,7 +189,6 @@ func LoadPlan() (*PlanConfig, error) {
 		BackendPublicURL:   endpoints.origin,
 		MASInternalURL:     masInternalURL,
 		CashierInternalURL: cashierInternalURL,
-		CashierToken:       cashierToken,
 		MASClientID:        os.Getenv("MAS_OIDC_CLIENT_ID"),
 		MASClientSecret:    os.Getenv("MAS_OIDC_CLIENT_SECRET"),
 		PlanSessionKey:     os.Getenv("PLAN_SESSION_KEY"),

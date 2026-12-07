@@ -31,10 +31,10 @@ func TestHTTPCashierClientUsesPrivateMXIDHeader(t *testing.T) {
 			http.Error(w, "wrong route", http.StatusBadRequest)
 			return
 		}
-		if got, want := r.Header.Get(planMXIDHeader), "@alice:telecrypt.io"; got != want {
+		if got, want := r.Header.Get("X-TeleCrypt-MXID"), ""; got != want {
 			t.Errorf("Cashier MXID header = %q, want %q", got, want)
 		}
-		if got, want := r.Header.Get("Authorization"), "Bearer "+testCashierPlanToken; got != want {
+		if got, want := r.Header.Get("Authorization"), "Bearer user-token"; got != want {
 			t.Errorf("Cashier Authorization header = %q, want bearer credential", got)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -42,11 +42,11 @@ func TestHTTPCashierClientUsesPrivateMXIDHeader(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client, err := NewHTTPCashierClient(server.URL, testCashierPlanToken, server.Client())
+	client, err := NewHTTPCashierClient(server.URL, server.Client())
 	if err != nil {
 		t.Fatalf("new HTTP Cashier client: %v", err)
 	}
-	state, err := client.PlanState(t.Context(), Principal{MXID: "@alice:telecrypt.io"})
+	state, err := client.PlanState(t.Context(), Principal{MXID: "@alice:telecrypt.io", AccessToken: "user-token"})
 	if err != nil {
 		t.Fatalf("PlanState: %v", err)
 	}
@@ -70,7 +70,7 @@ func TestHTTPCashierClientCanonicalizesEscapedMemberRemovalPath(t *testing.T) {
 			http.Error(w, "wrong escaped route", http.StatusBadRequest)
 			return
 		}
-		if r.Header.Get(planMXIDHeader) != "@admin:telecrypt.io" || r.Header.Get("Authorization") != "Bearer "+testCashierPlanToken {
+		if r.Header.Get("X-TeleCrypt-MXID") != "" || r.Header.Get("Authorization") != "Bearer user-token" {
 			http.Error(w, "wrong principal", http.StatusUnauthorized)
 			return
 		}
@@ -78,13 +78,13 @@ func TestHTTPCashierClientCanonicalizesEscapedMemberRemovalPath(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client, err := NewHTTPCashierClient(server.URL, testCashierPlanToken, server.Client())
+	client, err := NewHTTPCashierClient(server.URL, server.Client())
 	if err != nil {
 		t.Fatalf("new HTTP Cashier client: %v", err)
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := client.RemoveMember(t.Context(), Principal{MXID: "@admin:telecrypt.io"}, tc.mxid); err != nil {
+			if err := client.RemoveMember(t.Context(), Principal{MXID: "@admin:telecrypt.io", AccessToken: "user-token"}, tc.mxid); err != nil {
 				t.Fatalf("RemoveMember(%q): %v", tc.mxid, err)
 			}
 			if !strings.Contains(pathPrefix+url.PathEscape(tc.mxid)+"/remove", "/remove") {
@@ -100,11 +100,11 @@ func TestHTTPCashierClientReturnsBusinessStatus(t *testing.T) {
 		http.Error(w, "provider detail access_token="+secret+" tail", http.StatusConflict)
 	}))
 	defer server.Close()
-	client, err := NewHTTPCashierClient(server.URL, testCashierPlanToken, server.Client())
+	client, err := NewHTTPCashierClient(server.URL, server.Client())
 	if err != nil {
 		t.Fatalf("new HTTP Cashier client: %v", err)
 	}
-	err = client.AttachMember(t.Context(), Principal{MXID: "@alice:telecrypt.io"}, "@bot:telecrypt.io")
+	err = client.AttachMember(t.Context(), Principal{MXID: "@alice:telecrypt.io", AccessToken: "user-token"}, "@bot:telecrypt.io")
 	var cashierError *CashierError
 	if !errors.As(err, &cashierError) || cashierError.StatusCode != http.StatusConflict {
 		t.Fatalf("AttachMember error = %#v, want CashierError 409", err)
@@ -120,11 +120,11 @@ func TestHTTPCashierClientReadsMembershipChangedMarker(t *testing.T) {
 		http.Error(w, "member changed but projection failed", http.StatusInternalServerError)
 	}))
 	defer server.Close()
-	client, err := NewHTTPCashierClient(server.URL, testCashierPlanToken, server.Client())
+	client, err := NewHTTPCashierClient(server.URL, server.Client())
 	if err != nil {
 		t.Fatalf("new HTTP Cashier client: %v", err)
 	}
-	err = client.AttachMember(t.Context(), Principal{MXID: "@alice:telecrypt.io"}, "@bot:telecrypt.io")
+	err = client.AttachMember(t.Context(), Principal{MXID: "@alice:telecrypt.io", AccessToken: "user-token"}, "@bot:telecrypt.io")
 	var cashierError *CashierError
 	if !errors.As(err, &cashierError) {
 		t.Fatalf("AttachMember error = %v, want CashierError", err)
@@ -136,7 +136,7 @@ func TestHTTPCashierClientReadsMembershipChangedMarker(t *testing.T) {
 
 func TestHTTPCashierClientPreservesResponseCloseFailure(t *testing.T) {
 	closeErr := errors.New("Cashier response close failed")
-	client, err := NewHTTPCashierClient("http://cashier.example", testCashierPlanToken, &http.Client{})
+	client, err := NewHTTPCashierClient("http://cashier.example", &http.Client{})
 	if err != nil {
 		t.Fatalf("new HTTP Cashier client: %v", err)
 	}
@@ -146,7 +146,7 @@ func TestHTTPCashierClientPreservesResponseCloseFailure(t *testing.T) {
 			Body:       &cashierResponseBody{reader: strings.NewReader("no seats"), closeErr: closeErr},
 		}, nil
 	})
-	err = client.AttachMember(context.Background(), Principal{MXID: "@alice:telecrypt.io"}, "@bot:telecrypt.io")
+	err = client.AttachMember(context.Background(), Principal{MXID: "@alice:telecrypt.io", AccessToken: "user-token"}, "@bot:telecrypt.io")
 	var cashierError *CashierError
 	if !errors.As(err, &cashierError) || !errors.Is(err, closeErr) {
 		t.Fatalf("Cashier response error = %v, want CashierError with close failure", err)
@@ -154,7 +154,7 @@ func TestHTTPCashierClientPreservesResponseCloseFailure(t *testing.T) {
 }
 
 func TestHTTPCashierClientDoesNotUseAmbientProxy(t *testing.T) {
-	client, err := NewHTTPCashierClient("http://cashier.example", testCashierPlanToken, nil)
+	client, err := NewHTTPCashierClient("http://cashier.example", nil)
 	if err != nil {
 		t.Fatalf("NewHTTPCashierClient: %v", err)
 	}
@@ -178,11 +178,11 @@ func TestHTTPCashierClientRejectsRedirects(t *testing.T) {
 			Request:    r,
 		}, nil
 	})}
-	client, err := NewHTTPCashierClient("http://cashier.example", testCashierPlanToken, httpClient)
+	client, err := NewHTTPCashierClient("http://cashier.example", httpClient)
 	if err != nil {
 		t.Fatalf("new HTTP Cashier client: %v", err)
 	}
-	if err := client.AttachMember(t.Context(), Principal{MXID: "@alice:telecrypt.io"}, "@bot:telecrypt.io"); err == nil {
+	if err := client.AttachMember(t.Context(), Principal{MXID: "@alice:telecrypt.io", AccessToken: "user-token"}, "@bot:telecrypt.io"); err == nil {
 		t.Fatal("AttachMember unexpectedly followed redirect")
 	}
 	if calls != 1 {

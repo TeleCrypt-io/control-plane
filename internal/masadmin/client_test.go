@@ -208,7 +208,8 @@ func TestUserTransportErrorRetainsCompleteCause(t *testing.T) {
 	client.httpClient.Transport = masadminRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return nil, transportErr
 	})
-	_, err := client.GetUser(context.Background(), userID)
+	var out map[string]any
+	err := client.get(context.Background(), "/api/admin/v1/users/"+userID, &out)
 	if err == nil || !strings.Contains(err.Error(), "dial failed for "+userID+" tail") || !errors.Is(err, transportErr) {
 		t.Fatalf("GetUser error = %v, want complete raw transport cause", err)
 	}
@@ -661,45 +662,6 @@ func TestListUserEmails_RejectsCursorCycle(t *testing.T) {
 	}
 }
 
-func TestLockUser(t *testing.T) {
-	fake := newFakeMASAdmin("janitor-client", "s3cr3t")
-	srv := fake.server()
-	defer srv.Close()
-
-	fake.addUser("user-1", "stale-agent", time.Now().Add(-72*time.Hour), false)
-
-	c := NewClient(srv.URL, "janitor-client", "s3cr3t")
-	ctx := context.Background()
-
-	err := c.LockUser(ctx, testULID("user-1"))
-	if err != nil {
-		t.Fatalf("LockUser: %v", err)
-	}
-
-	users, err := c.ListUsers(ctx)
-	if err != nil {
-		t.Fatalf("ListUsers after lock: %v", err)
-	}
-	if len(users) != 1 || users[0].LockedAt == nil {
-		t.Fatalf("expected user-1 to be locked, got %+v", users)
-	}
-}
-
-func TestLockUser_NotFound(t *testing.T) {
-	fake := newFakeMASAdmin("janitor-client", "s3cr3t")
-	srv := fake.server()
-	defer srv.Close()
-
-	c := NewClient(srv.URL, "janitor-client", "s3cr3t")
-	err := c.LockUser(context.Background(), testULID("no-such-user"))
-	if err == nil {
-		t.Fatal("expected an error locking an unknown user ID")
-	}
-	if !errors.Is(err, ErrUserNotFound) {
-		t.Errorf("error = %v, want errors.Is(..., ErrUserNotFound)", err)
-	}
-}
-
 func TestMASFieldValidationRejectsAmbiguousIdentitiesAndOversizedTokens(t *testing.T) {
 	for _, test := range []struct {
 		name  string
@@ -768,34 +730,5 @@ func TestValidMXIDBoundsTheCompleteIdentity(t *testing.T) {
 	}
 	if ValidMXID("agent+01", "") {
 		t.Fatal("ValidMXID accepted an empty server name")
-	}
-}
-
-func TestManualAccountLockAndUnlockByUsername(t *testing.T) {
-	fake := newFakeMASAdmin("plan-admin", "test-secret")
-	fake.addUser("1", "bot/one", time.Now().Add(-time.Hour), false)
-	srv := fake.server()
-	defer srv.Close()
-	client := NewClient(srv.URL, "plan-admin", "test-secret")
-	user, err := client.GetUserByUsername(t.Context(), "bot/one")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := client.LockUser(t.Context(), user.ID); err != nil {
-		t.Fatal(err)
-	}
-	locked, err := client.GetUserByUsername(t.Context(), "bot/one")
-	if err != nil || locked.LockedAt == nil {
-		t.Fatalf("locked user = %#v, %v", locked, err)
-	}
-	if err := client.UnlockUser(t.Context(), user.ID); err != nil {
-		t.Fatal(err)
-	}
-	unlocked, err := client.GetUserByUsername(t.Context(), "bot/one")
-	if err != nil || unlocked.LockedAt != nil {
-		t.Fatalf("unlocked user = %#v, %v", unlocked, err)
-	}
-	if err := client.UnlockUser(t.Context(), canonicalTestULID("missing")); !errors.Is(err, ErrUserNotFound) {
-		t.Fatalf("missing unlock = %v", err)
 	}
 }

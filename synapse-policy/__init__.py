@@ -1,13 +1,12 @@
 """TeleCrypt capability policy for pinned, unmodified upstream Synapse.
 
 Cashier owns entitlements and accounting; Synapse owns events and media metadata.
-Only committed local originals are reported as uploads. Deletion recovery walks
+Deletion recovery walks
 Synapse's persisted redactions; no separate journal or cursor is written.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -15,15 +14,12 @@ import shutil
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
-from synapse.api.errors import Codes
-from synapse.module_api import ModuleApi, NOT_SPAM, make_deferred_yieldable
+from synapse.api.errors import Codes, SynapseError
+from synapse.module_api import ModuleApi, NOT_SPAM
 from synapse.module_api.callbacks.ratelimit_callbacks import RatelimitOverride
 from synapse.storage.databases.main.events_worker import EventRedactBehaviour
-from synapse.util.duration import Duration
-from twisted.web.client import readBody
-from twisted.web.http_headers import Headers
+from synapse.http.server import DirectServeJsonResource
 
 logger = logging.getLogger(__name__)
 
@@ -37,9 +33,7 @@ MEDIA_ID_KEY = "io.telecrypt.media_id"
 # Stock Synapse generates ordinary local IDs with random_string(24), ASCII letters.
 # URL-preview IDs are date-prefixed and must never reach the ordinary media deleter.
 LOCAL_MEDIA_ID = re.compile(r"[A-Za-z]{24}\Z")
-CASHIER_TOKEN_ENV = "CASHIER_SYNAPSE_TOKEN"
-UPLOAD_WEBHOOK_PATH = "/internal/cashier/file_upload_webhook"
-DELETE_WEBHOOK_PATH = "/internal/cashier/file_delete_webhook"
+OWNER_MEDIA_PATH = "/_matrix/client/unstable/io.telecrypt/media"
 NIGHTLY_INTERVAL_MS = 24 * 60 * 60 * 1000
 
 _DENIAL_MESSAGE = (
@@ -81,31 +75,17 @@ class TcController:
     """Apply local entitlement state through stock Synapse callbacks."""
 
     def __init__(self, config: dict[str, Any], api: ModuleApi) -> None:
-        for name in ("CASHIER_PLAN_TOKEN", "CASHIER_JANITOR_TOKEN"):
-            if name in os.environ:
-                raise ValueError(f"{name} must be unset for Synapse")
-        token = os.environ.get(CASHIER_TOKEN_ENV, "")
-        if len(token) != 64 or any(char not in "0123456789abcdef" for char in token):
-            raise ValueError(f"{CASHIER_TOKEN_ENV} must be 64 lowercase hexadecimal characters")
-        url = config.get("cashier_internal_url")
-        if not isinstance(url, str):
-            raise ValueError("cashier_internal_url must be an absolute HTTP or HTTPS URL")
-        try:
-            endpoint = urlsplit(url)
-            host = endpoint.hostname
-        except ValueError as error:
-            raise ValueError("cashier_internal_url must be an absolute HTTP or HTTPS URL") from error
-        if endpoint.scheme not in ("http", "https") or not endpoint.netloc or not host:
-            raise ValueError("cashier_internal_url must be an absolute HTTP or HTTPS URL")
+        lookback_days = config.get("redaction_lookback_days", 30)
+        if type(lookback_days) is not int or lookback_days <= 0:
+            raise ValueError("redaction_lookback_days must be a positive integer")
+        self._redaction_lookback_ms = lookback_days * 24 * 60 * 60 * 1000
         self._api = api
         # These pinned internals are necessary: stock ModuleApi has no committed-media
         # lookup/deletion API. The wheel is tested against the exact upstream image.
         self._store = api._hs.get_datastores().main
         self._clock = api._hs.get_clock()
-        self._cashier_token = token
-        self._cashier_internal_url = url.rstrip("/")
         self._deleting: set[str] = set()
-        self._accounting: set[str] = set()
+        api.register_web_resource(OWNER_MEDIA_PATH, OwnerMediaResource(self))
         api.register_media_repository_callbacks(
             is_user_allowed_to_upload_media_of_size=self.is_user_allowed_to_upload_media_of_size,
         )
@@ -115,7 +95,6 @@ class TcController:
         api.register_spam_checker_callbacks(
             user_may_create_room=self.user_may_create_room,
             check_event_for_spam=self.check_event_for_spam,
-            check_media_file_for_spam=self.check_media_file_for_spam,
         )
         api.register_third_party_rules_callbacks(
             check_event_allowed=self.check_event_allowed,
@@ -168,38 +147,6 @@ class TcController:
             return Codes.FORBIDDEN, {"error": _DENIAL_MESSAGE}
         return NOT_SPAM
 
-    async def check_media_file_for_spam(self, file: Any, file_info: Any) -> Any:
-        # This callback precedes the metadata commit. Never bill from this hook.
-        if (
-            file_info.server_name is None and not file_info.url_cache
-            and file_info.thumbnail is None and _local_media_id(file_info.file_id)
-            and file_info.file_id not in self._accounting
-        ):
-            self._accounting.add(file_info.file_id)
-            self._api._hs.run_as_background_process("tc_committed_upload", self._account_committed_upload, file_info.file_id)
-        return NOT_SPAM
-
-    async def _account_committed_upload(self, media_id: str) -> None:
-        try:
-            # Yield before querying, and bound the wait for failed/uncommitted uploads.
-            # The daily Cashier inventory reconciles notifications missed after this window.
-            for _ in range(20):
-                await self._clock.sleep(Duration(seconds=0.5))
-                media = await self._store.get_local_media(media_id)
-                if (
-                    media is not None and not media.url_cache
-                    and media.user_id and self._api.is_mine(media.user_id)
-                    and type(media.media_length) is int and media.media_length >= 0
-                ):
-                    await self._post_cashier(UPLOAD_WEBHOOK_PATH, {
-                        "user_id": media.user_id, "media_id": media_id, "size_bytes": media.media_length,
-                    })
-                    return
-        except Exception:
-            logger.error("tc_controller: committed upload accounting failed: media_id=%s", media_id)
-        finally:
-            self._accounting.discard(media_id)
-
     async def _verified_redaction(self, event: Any) -> str | None:
         if (
             event is None or event.type != "m.room.redaction"
@@ -230,8 +177,10 @@ class TcController:
             txn.execute(
                 "SELECT e.event_id FROM events AS e "
                 "JOIN event_json AS j ON j.event_id = e.event_id "
-                "WHERE e.type = ? AND j.json LIKE ? AND NOT e.outlier",
-                ("m.room.redaction", '%"' + MEDIA_ID_KEY + '"%'),
+                "WHERE e.type = ? AND j.json LIKE ? AND NOT e.outlier "
+                "AND e.received_ts >= ?",
+                ("m.room.redaction", '%"' + MEDIA_ID_KEY + '"%',
+                 self._clock.time_msec() - self._redaction_lookback_ms),
             )
             return [row[0] for row in txn]
 
@@ -250,47 +199,58 @@ class TcController:
             media = await self._store.get_local_media(media_id)
             if media is None or media.url_cache or media.user_id != event.sender or media.media_length is None:
                 return
-            repo = self._api._hs.get_media_repository()
-            root = Path(repo.primary_base_path)
-            # An offline media tree must not be mistaken for successful deletion.
-            (root / "local_content").stat()
-            # Stock deletion ignores thumbnail errors before removing uploader
-            # metadata. Preserve that ownership evidence until thumbnails are gone.
-            try:
-                shutil.rmtree(repo.filepaths.local_media_thumbnail_dir(media_id))
-            except FileNotFoundError:
-                pass
-            await repo.delete_local_media_ids([media_id])
-            (root / "local_content").stat()
-            for path in (
-                repo.filepaths.local_media_filepath(media_id),
-                repo.filepaths.local_media_thumbnail_dir(media_id),
-            ):
-                try:
-                    os.lstat(path)
-                except FileNotFoundError:
-                    continue
-                raise OSError("Media remains on disk")
-            if await self._store.get_local_media(media_id) is not None:
-                raise OSError("Media metadata remains")
-            # If Cashier is unavailable after physical deletion, Janitor's nightly
-            # full Synapse media inventory reconciles accounting. No retry journal.
-            await self._post_cashier(DELETE_WEBHOOK_PATH, {"media_id": media_id})
+            await self._delete_media(media_id)
         except Exception:
             # Never log filenames, room names, senders, HTTP bodies or exception text.
             logger.error("tc_controller: redaction deletion failed: media_id=%s", media_id)
         finally:
             self._deleting.discard(media_id)
 
-    async def _post_cashier(self, path: str, payload: dict[str, Any]) -> None:
-        response = await self._api.http_client.request(
-            "POST", self._cashier_internal_url + path,
-            data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
-            headers=Headers({
-                b"Content-Type": [b"application/json"],
-                b"Authorization": [b"Bearer " + self._cashier_token.encode("ascii")],
-            }),
-        )
-        await make_deferred_yieldable(readBody(response))
-        if not 200 <= response.code < 300:
-            raise RuntimeError(f"Cashier notification returned HTTP {response.code}")
+    async def _delete_media(self, media_id: str) -> None:
+        repo = self._api._hs.get_media_repository()
+        root = Path(repo.primary_base_path)
+        # An offline media tree must not be mistaken for successful deletion.
+        (root / "local_content").stat()
+        # Stock deletion ignores thumbnail errors before removing uploader
+        # metadata. Preserve that ownership evidence until thumbnails are gone.
+        try:
+            shutil.rmtree(repo.filepaths.local_media_thumbnail_dir(media_id))
+        except FileNotFoundError:
+            pass
+        await repo.delete_local_media_ids([media_id])
+        (root / "local_content").stat()
+        for path in (
+            repo.filepaths.local_media_filepath(media_id),
+            repo.filepaths.local_media_thumbnail_dir(media_id),
+        ):
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                continue
+            raise OSError("Media remains on disk")
+        if await self._store.get_local_media(media_id) is not None:
+            raise OSError("Media metadata remains")
+
+
+class OwnerMediaResource(DirectServeJsonResource):
+    """Delete local media only with its uploader's native Matrix credential."""
+
+    isLeaf = True
+
+    def __init__(self, controller: TcController) -> None:
+        super().__init__(clock=controller._clock)
+        self._controller = controller
+
+    async def _async_render_DELETE(self, request: Any) -> tuple[int, dict]:
+        controller = self._controller
+        requester = await controller._api.get_user_by_req(request)
+        media_id = request.path.decode("ascii", errors="replace").removeprefix(OWNER_MEDIA_PATH + "/")
+        if not _local_media_id(media_id):
+            raise SynapseError(404, "Media not found", Codes.NOT_FOUND)
+        media = await controller._store.get_local_media(media_id)
+        if media is None or media.url_cache:
+            raise SynapseError(404, "Media not found", Codes.NOT_FOUND)
+        if media.user_id != requester.user.to_string():
+            raise SynapseError(403, "Media belongs to another user", Codes.FORBIDDEN)
+        await controller._delete_media(media_id)
+        return 200, {}

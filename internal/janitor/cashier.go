@@ -23,13 +23,6 @@ type LifecycleAction struct {
 	DueAt  time.Time `json:"due_at"`
 }
 
-type SubscriptionSnapshot struct {
-	SubscriptionID    string `json:"subscription_id"`
-	Status            string `json:"status"`
-	ProviderProductID string `json:"provider_product_id"`
-	TeamID            string `json:"team_id"`
-}
-
 type DigestCursor struct {
 	CreatedAt time.Time `json:"created_at"`
 	EmailID   string    `json:"email_id"`
@@ -49,14 +42,8 @@ func (c DigestCursor) Valid() bool {
 }
 
 type cashierAPI interface {
-	StorageAccounts(context.Context) ([]string, error)
-	ReconcileStorage(context.Context, string) (StorageReconciliation, error)
-	SyncLifecycleAccount(context.Context, string, time.Time) error
 	LifecycleActions(context.Context) ([]LifecycleAction, error)
-	ExecuteSuspension(context.Context, string) (bool, error)
-	StartRemoval(context.Context, string) (bool, error)
 	FinishRemoval(context.Context, string) (bool, error)
-	ProviderSubscriptionSnapshot(context.Context) ([]SubscriptionSnapshot, error)
 	JanitorDigestCursor(context.Context) (DigestCursor, bool, error)
 	SetJanitorDigestCursor(context.Context, DigestCursor) error
 }
@@ -81,11 +68,6 @@ func NewCashierClient(serviceToken string) *CashierClient {
 	}
 }
 
-type accountSyncRequest struct {
-	MXID      string    `json:"mxid"`
-	CreatedAt time.Time `json:"created_at"`
-}
-
 type accountRequest struct {
 	MXID string `json:"mxid"`
 }
@@ -99,38 +81,16 @@ type cursorResult struct {
 	Cursor *DigestCursor `json:"cursor,omitempty"`
 }
 
-func (c *CashierClient) SyncLifecycleAccount(ctx context.Context, mxid string, createdAt time.Time) error {
-	return c.do(ctx, http.MethodPost, "/account-sync", accountSyncRequest{MXID: mxid, CreatedAt: createdAt}, nil)
-}
-
 func (c *CashierClient) LifecycleActions(ctx context.Context) ([]LifecycleAction, error) {
 	var actions []LifecycleAction
 	err := c.do(ctx, http.MethodGet, "/actions", nil, &actions)
 	return actions, err
 }
 
-func (c *CashierClient) ExecuteSuspension(ctx context.Context, mxid string) (bool, error) {
-	var result actionResult
-	err := c.do(ctx, http.MethodPost, "/suspend", accountRequest{MXID: mxid}, &result)
-	return result.Applied, err
-}
-
-func (c *CashierClient) StartRemoval(ctx context.Context, mxid string) (bool, error) {
-	var result actionResult
-	err := c.do(ctx, http.MethodPost, "/start-removal", accountRequest{MXID: mxid}, &result)
-	return result.Applied, err
-}
-
 func (c *CashierClient) FinishRemoval(ctx context.Context, mxid string) (bool, error) {
 	var result actionResult
 	err := c.do(ctx, http.MethodPost, "/finish-removal", accountRequest{MXID: mxid}, &result)
 	return result.Applied, err
-}
-
-func (c *CashierClient) ProviderSubscriptionSnapshot(ctx context.Context) ([]SubscriptionSnapshot, error) {
-	var subscriptions []SubscriptionSnapshot
-	err := c.do(ctx, http.MethodGet, "/subscriptions", nil, &subscriptions)
-	return subscriptions, err
 }
 
 func (c *CashierClient) JanitorDigestCursor(ctx context.Context) (DigestCursor, bool, error) {
@@ -204,20 +164,3 @@ func noProxyTransport() http.RoundTripper {
 }
 
 var _ cashierAPI = (*CashierClient)(nil)
-
-type StorageReconciliation struct {
-	BeforeBytes      int64 `json:"before_bytes"`
-	AfterBytes       int64 `json:"after_bytes"`
-	CorrectedRecords int64 `json:"corrected_records"`
-}
-
-func (c *CashierClient) StorageAccounts(ctx context.Context) ([]string, error) {
-	var accounts []string
-	err := c.do(ctx, http.MethodGet, "/storage-accounts", nil, &accounts)
-	return accounts, err
-}
-func (c *CashierClient) ReconcileStorage(ctx context.Context, mxid string) (StorageReconciliation, error) {
-	var result StorageReconciliation
-	err := c.do(ctx, http.MethodPost, "/reconcile-storage", accountRequest{MXID: mxid}, &result)
-	return result, err
-}

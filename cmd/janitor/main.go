@@ -1,8 +1,5 @@
-// Command janitor is TeleCrypt.io's one-shot lifecycle process. Each invocation uses its standing
-// MAS and Synapse admin credentials for the agreed account-maintenance operation and, when
-// configured, performs one read-only Dodo reconciliation and emails discrepancies.
-//
-// Janitor is a one-shot process and opens no listening network port.
+// Command janitor performs MAS account deactivation and signup digest reporting.
+// It runs once and opens no network listener.
 package main
 
 import (
@@ -15,7 +12,6 @@ import (
 	"github.com/TeleCrypt-io/controlplane/internal/config"
 	"github.com/TeleCrypt-io/controlplane/internal/janitor"
 	"github.com/TeleCrypt-io/controlplane/internal/masadmin"
-	"github.com/TeleCrypt-io/controlplane/internal/synapseadmin"
 )
 
 func main() {
@@ -48,12 +44,7 @@ func run() error {
 
 func build(cfg *config.JanitorConfig) *janitor.Sweeper {
 	masClient := masadmin.NewClient(cfg.MASAdminURL, cfg.MASAdminClientID, cfg.MASAdminClientSecret)
-	synapseClient := synapseadmin.NewClient(cfg.SynapseAdminURL, cfg.SynapseAdminToken)
 	cashierClient := janitor.NewCashierClient(cfg.CashierToken)
-	var dodoReader janitor.DodoReconciler
-	if cfg.DodoReadOnlyAPIURL != "" {
-		dodoReader = janitor.NewDodoReader(cfg.DodoReadOnlyAPIURL, cfg.DodoReadOnlyAPIKey)
-	}
 	mailer := &janitor.SMTPMailer{
 		Host:     cfg.SMTPHost,
 		Port:     janitorSMTPPort,
@@ -62,7 +53,7 @@ func build(cfg *config.JanitorConfig) *janitor.Sweeper {
 		From:     cfg.SMTPFrom,
 	}
 
-	return janitor.NewLifecycleSweeper(masClient, synapseClient, cashierClient, mailer, dodoReader, janitor.Config{
+	return janitor.NewLifecycleSweeper(masClient, cashierClient, mailer, janitor.Config{
 		ServerName: cfg.ServerName, OperatorEmail: cfg.OperatorEmail, ProtectedMXIDs: cfg.ProtectedMXIDs,
 	})
 }

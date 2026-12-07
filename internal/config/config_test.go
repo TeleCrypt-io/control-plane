@@ -80,9 +80,6 @@ func TestLoadPlanDerivesPublicURLsFromServerName(t *testing.T) {
 	if got, want := cfg.CashierInternalURL, "http://127.0.0.1:9011"; got != want {
 		t.Fatalf("CashierInternalURL = %q, want %q", got, want)
 	}
-	if cfg.CashierToken != testPlanToken {
-		t.Fatal("Plan did not load its Cashier credential")
-	}
 	for field, values := range map[string][2]string{
 		"BillingPortalURL": {cfg.BillingPortalURL, "https://portal.example.invalid/login"},
 	} {
@@ -189,18 +186,6 @@ func TestLoadPlanRejectsShortPlanSessionKey(t *testing.T) {
 	}
 }
 
-func TestLoadPlanRequiresItsOwnCashierToken(t *testing.T) {
-	for _, value := range []string{"", "short", strings.Repeat("A", 64), strings.Repeat("g", 64)} {
-		t.Run(value, func(t *testing.T) {
-			setRequiredPlanEnv(t)
-			t.Setenv("CASHIER_PLAN_TOKEN", value)
-			if _, err := LoadPlan(); err == nil || !strings.Contains(err.Error(), "CASHIER_PLAN_TOKEN") {
-				t.Fatalf("LoadPlan accepted invalid token %q", value)
-			}
-		})
-	}
-}
-
 func TestLoadPlanRejectsOtherServicesCashierTokens(t *testing.T) {
 	for _, name := range []string{"CASHIER_JANITOR_TOKEN", "CASHIER_SYNAPSE_TOKEN"} {
 		t.Run(name, func(t *testing.T) {
@@ -274,16 +259,14 @@ func TestLoadJanitorDoesNotRequireDatabaseCredentials(t *testing.T) {
 	if got, want := cfg.MASAdminURL, "http://mas.matrix:8081"; got != want {
 		t.Fatalf("MASAdminURL = %q, want %q", got, want)
 	}
-	if got, want := cfg.SynapseAdminURL, "http://synapse.matrix:8008"; got != want {
-		t.Fatalf("SynapseAdminURL = %q, want %q", got, want)
-	}
+
 	if cfg.CashierToken != testJanitorToken {
 		t.Fatal("Janitor did not load its Cashier credential")
 	}
 }
 
 func TestLoadJanitorRequiresValidCrossHostURLs(t *testing.T) {
-	for _, name := range []string{"MAS_ADMIN_URL", "SYNAPSE_ADMIN_URL"} {
+	for _, name := range []string{"MAS_ADMIN_URL"} {
 		for _, value := range []string{"", "service.matrix:8008", "ftp://service.matrix:8008", "http:///missing-host", "http://:80"} {
 			t.Run(name+"/"+value, func(t *testing.T) {
 				setRequiredJanitorEnv(t)
@@ -353,18 +336,6 @@ func TestLoadJanitorRequiresCompleteSMTP(t *testing.T) {
 		t.Fatalf("LoadJanitor error = %v, want invalid OPERATOR_EMAIL", err)
 	}
 
-}
-
-func TestLoadJanitorRunsDodoReconciliationWithoutOptionalMail(t *testing.T) {
-	setRequiredJanitorEnv(t)
-	for _, name := range []string{"OPERATOR_EMAIL", "SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_FROM"} {
-		t.Setenv(name, "")
-	}
-	t.Setenv("DODO_READ_ONLY_API_URL", "https://test.dodopayments.com")
-	t.Setenv("DODO_READ_ONLY_API_KEY", "read-only-test-key")
-	if _, err := LoadJanitor(); err != nil {
-		t.Fatalf("LoadJanitor with Dodo reconciliation and optional mail disabled: %v", err)
-	}
 }
 
 func TestLoadJanitorRequiresCanonicalMASClientULID(t *testing.T) {

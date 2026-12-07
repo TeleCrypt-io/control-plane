@@ -164,3 +164,36 @@ func (c *OIDCClient) Revoke(ctx context.Context, token string) error {
 	readErr, closeErr := httpdiag.DrainAndClose(resp.Body)
 	return errors.Join(readErr, closeErr)
 }
+
+// Refresh obtains a current MAS access token and persists the rotated refresh token in Plan's cookie.
+func (c *OIDCClient) Refresh(ctx context.Context, refresh string) (access, rotated string, err error) {
+	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth(c.clientID, c.clientSecret)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == 400 || resp.StatusCode == 401 {
+		return "", "", errUnauthorized
+	}
+	if resp.StatusCode != 200 {
+		return "", "", fmt.Errorf("MAS refresh returned %d", resp.StatusCode)
+	}
+	var out struct {
+		Access  string `json:"access_token"`
+		Refresh string `json:"refresh_token"`
+	}
+	if err = jsonbody.Decode(resp.Body, &out); err != nil {
+		return "", "", err
+	}
+	if !validOIDCField(out.Access, maxOIDCFieldBytes) || !validOIDCField(out.Refresh, maxOIDCFieldBytes) {
+		return "", "", fmt.Errorf("invalid MAS refresh response")
+	}
+	return out.Access, out.Refresh, nil
+}

@@ -24,7 +24,7 @@ var errUnauthorized = errors.New("unauthorized")
 
 // Session signs a MAS refresh token with a seven-day maximum browser lifetime.
 // It is deliberately Plan-owned rather than shared with Cashier: Cashier receives only the
-// authenticated Matrix identity over the fixed private pod-local connection.
+// current MAS user access token over the fixed private pod-local connection.
 type Session struct {
 	key []byte
 }
