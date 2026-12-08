@@ -12,7 +12,7 @@ import (
 
 func TestMASSessionLoginRevocationOutageAndLogoutRetry(t *testing.T) {
 	active, outage, failRevoke := true, false, false
-	introspections, revocations := 0, 0
+	introspections, revocations, refreshes := 0, 0, 0
 	mas := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()
 		if !ok || user != "plan" || pass != "test-secret" || r.Method != http.MethodPost {
@@ -23,6 +23,16 @@ func TestMASSessionLoginRevocationOutageAndLogoutRetry(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/oauth2/token" {
+			if err := r.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+			if r.Form.Get("grant_type") == "refresh_token" {
+				refreshes++
+				if !active {
+					http.Error(w, "revoked", 400)
+					return
+				}
+			}
 			fmt.Fprint(w, `{"access_token":"user-token","refresh_token":"mas-refresh"}`)
 			return
 		}
@@ -126,7 +136,7 @@ func TestMASSessionLoginRevocationOutageAndLogoutRetry(t *testing.T) {
 	if rec := call("POST", "/plan/members/leave", origin); rec.Code != 401 {
 		t.Fatalf("replayed revoked cookie: %d", rec.Code)
 	}
-	if introspections < 8 || revocations != 2 {
+	if introspections != 1 || refreshes < 4 || revocations != 2 {
 		t.Fatalf("MAS calls: %d %d", introspections, revocations)
 	}
 }

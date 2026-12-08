@@ -31,7 +31,7 @@ func TestCheckoutAuthenticatesBuyerAndRequiresSameOrigin(t *testing.T) {
 			req.Header.Set("Origin", tc.origin)
 			if tc.login {
 				session := httptest.NewRecorder()
-				server.session.Set(session, "refresh")
+				server.session.Set(session, "refresh", "@alice:stage.telecrypt.io")
 				for _, c := range session.Result().Cookies() {
 					if c.Name == sessionCookieName {
 						req.AddCookie(c)
@@ -78,7 +78,7 @@ func TestBrowserScopesCookiesAndClearsLegacySession(t *testing.T) {
 	origin, _ := url.Parse("https://backend.stage.telecrypt.io/plan/callback")
 	jar.SetCookies(origin, []*http.Cookie{{Name: "tc_plan_session", Value: "legacy-refresh", Path: "/", Secure: true}})
 	rec := httptest.NewRecorder()
-	server.session.Set(rec, "new-refresh")
+	server.session.Set(rec, "new-refresh", "@alice:stage.telecrypt.io")
 	setOAuthCookies(rec, "state", "verifier")
 	jar.SetCookies(origin, rec.Result().Cookies())
 	for _, path := range []string{"/plan", "/plan/callback", "/plan/overview", "/plan/checkout", "/plan/logout", "/_matrix/client/v3/sync", "/auth/oauth2/token", "/register", "/health", "/planner"} {

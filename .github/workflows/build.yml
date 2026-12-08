@@ -254,7 +254,6 @@ jobs:
           --env MAS_OIDC_CLIENT_ID=01J00000000000000000000000 \
           --env MAS_OIDC_CLIENT_SECRET=smoke-secret \
           --env PLAN_SESSION_KEY=ssssssssssssssssssssssssssssssss \
-          --env CASHIER_PLAN_TOKEN=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
           --env PLAN_BILLING_PORTAL_URL=https://portal.example.invalid/login \
           "$IMAGE_REF" /plan
           wait_for_status() {

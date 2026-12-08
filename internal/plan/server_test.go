@@ -589,7 +589,7 @@ func renderAuthenticatedPlan(t *testing.T, state PlanState) string {
 	srv := testServer()
 	srv.cashier = &fakeCashier{state: state}
 	cookieRecorder := httptest.NewRecorder()
-	srv.session.Set(cookieRecorder, "refresh-alice")
+	srv.session.Set(cookieRecorder, "refresh-alice", "@alice:stage.telecrypt.io")
 	cookie := cookieRecorder.Result().Cookies()[0]
 	req := httptest.NewRequest(http.MethodGet, "/plan/overview", nil)
 	req.AddCookie(cookie)
@@ -627,9 +627,9 @@ func TestPlanCommandsRequireAuthenticatedBrowserSession(t *testing.T) {
 func TestPlanRejectsSessionForAnotherClient(t *testing.T) {
 	srv := testServer()
 	cookieRecorder := httptest.NewRecorder()
-	srv.session.Set(cookieRecorder, "foreign-refresh")
+	srv.session.Set(cookieRecorder, "foreign-refresh", "@alice:stage.telecrypt.io")
 	srv.oidc.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"active":true,"username":"alice","client_id":"other-client","token_type":"refresh_token"}`))}, nil
+		return &http.Response{StatusCode: 400, Body: io.NopCloser(strings.NewReader(`{"error":"invalid_grant"}`))}, nil
 	})
 	req := httptest.NewRequest(http.MethodPost, "/plan/members/add", nil)
 	req.AddCookie(cookieRecorder.Result().Cookies()[0])
@@ -876,7 +876,7 @@ func TestValidateLocalMXIDBoundsMatrixIdentity(t *testing.T) {
 func authenticatedPlanRequest(t *testing.T, srv *Server, method, path, body string) *http.Request {
 	t.Helper()
 	cookieRecorder := httptest.NewRecorder()
-	srv.session.Set(cookieRecorder, "refresh-alice")
+	srv.session.Set(cookieRecorder, "refresh-alice", "@alice:stage.telecrypt.io")
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.AddCookie(cookieRecorder.Result().Cookies()[0])
 	req.Header.Set("Origin", "https://backend.stage.telecrypt.io")

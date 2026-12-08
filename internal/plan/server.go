@@ -236,7 +236,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "login failed", http.StatusBadGateway)
 		return
 	}
-	s.session.Set(w, token)
+	s.session.Set(w, token, fmt.Sprintf("@%s:%s", username, s.cfg.ServerName))
 	http.Redirect(w, r, s.cfg.PlanPublicURL, http.StatusFound)
 }
 
@@ -563,36 +563,16 @@ func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) sessionPrincipal(w http.ResponseWriter, r *http.Request) (Principal, error) {
-	mxid, err := s.sessionMXID(r)
-	if err != nil {
-		return Principal{}, err
-	}
-	refresh, err := s.session.Token(r)
-	if err != nil {
-		return Principal{}, err
+	refresh, mxid, err := s.session.Get(r)
+	if err != nil || !validSessionMXID(mxid, s.cfg.ServerName) {
+		return Principal{}, errUnauthorized
 	}
 	access, rotated, err := s.oidc.Refresh(r.Context(), refresh)
 	if err != nil {
 		return Principal{}, err
 	}
-	s.session.Set(w, rotated)
+	s.session.Set(w, rotated, mxid)
 	return Principal{MXID: mxid, AccessToken: access}, nil
-}
-
-func (s *Server) sessionMXID(r *http.Request) (string, error) {
-	token, err := s.session.Token(r)
-	if err != nil {
-		return "", err
-	}
-	username, err := s.oidc.Username(r.Context(), token)
-	if err != nil {
-		return "", err
-	}
-	mxid := fmt.Sprintf("@%s:%s", username, s.cfg.ServerName)
-	if !validSessionMXID(mxid, s.cfg.ServerName) {
-		return "", errUnauthorized
-	}
-	return mxid, nil
 }
 
 func (s *Server) writeSessionError(w http.ResponseWriter, err error) {
@@ -610,14 +590,8 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request origin", http.StatusForbidden)
 		return
 	}
-	token, err := s.session.Token(r)
+	token, _, err := s.session.Get(r)
 	if err != nil {
-		s.writeSessionError(w, err)
-		return
-	}
-	// Introspect before every action. An already revoked token may still be
-	// submitted for idempotent revocation so interrupted sign-out can finish.
-	if _, err := s.oidc.Username(r.Context(), token); err != nil && !errors.Is(err, errUnauthorized) {
 		s.writeSessionError(w, err)
 		return
 	}

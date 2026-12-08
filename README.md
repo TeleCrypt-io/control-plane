@@ -9,8 +9,8 @@ configuration. See [`LICENSE`](./LICENSE) and [`NOTICE`](./NOTICE).
 ## Pricing transition boundaries
 
 Plan uses ordinary MAS OIDC and forwards the user's current MAS access token to Cashier. A signed,
-secure HttpOnly cookie holds the MAS refresh token for at most seven days. Every protected request
-introspects that token with Plan's ordinary client credentials, obtains a fresh access token
+secure HttpOnly cookie holds the login-established identity and MAS refresh token for at most
+seven days. Every protected request refreshes that token with Plan's ordinary client credentials
 and updates the cookie with the rotated refresh token; same-origin `POST /plan/logout`
 revokes it before clearing the cookie. MAS outages prevent management actions and allow retries.
 The session and transient OAuth cookies use `Path=/plan`. The former root-scoped session cookie
@@ -36,11 +36,11 @@ billing owner cannot leave while other members remain.
 
 Janitor is a scheduled one-shot process with MAS administration only. It completes pending
 MAS deactivation/erasure requested by Cashier and emails signup digests. Cashier owns its
-own maintenance timer, suspension, usage polling and bulk media deletion. Janitor has no
+in-process maintenance loop, suspension, usage polling and bulk media deletion. The daily digest
+reports every account created in the last 24 hours, including accounts without email. Janitor has no
 Synapse client, credential, storage sweep or billing relay.
 
-Set `JANITOR_PROTECTED_MXIDS` to exact local managed identities. Janitor always protects
-`cashier-admin` independently of that configuration. It checks exclusions before every
+Set `JANITOR_PROTECTED_MXIDS` to exact local managed identities. Salt Pillar supplies the protected accounts for both Cashier and Janitor. Janitor checks exclusions before every
 queued account cleanup, including retries scheduled before an upgrade.
 
 Headless registration belongs to the TeleCrypt CLI, which calls MAS public forms and OAuth directly.
@@ -61,30 +61,18 @@ upload, up to 128 MiB per file, or enable a Storage vault. Vaults use the state 
 `org.matrix.msc3088.purpose`, state key `org.matrix.msc3089.data_tree`, with
 `org.matrix.msc3088.enabled: true`. Both room creation and subsequent state events enforce
 this capability. Rooms require encryption; plaintext messages and stickers are rejected.
-Free message limits are 0.5/s with burst 10; paid and over-quota limits are 1/s with burst 20.
+Message rate limits for Free and paid/over-quota users come directly from module configuration
+supplied by Salt Pillar.
 
-The policy has no outbound HTTP client or Cashier credential. Cashier reads current usage
-from Synapse's native media statistics, both during maintenance and live Plan queries.
+The policy has no outbound HTTP client or Cashier credential. Cashier refreshes usage from
+Synapse's native aggregate statistics during maintenance; Plan reads stored snapshots.
 
-Clients delete an attachment through a standard `m.room.redaction` targeting its event and
-carrying `io.telecrypt.media_id` in `content`. Only ordinary local media IDs are accepted;
-URL-preview cache IDs, remote media and paths are excluded. The redaction sender must be both
-the attachment-event sender and the local media uploader. Room administration alone grants
-no right to delete another user's bytes.
-
-Deletion runs immediately in a background task and recovers shortly after startup and
-nightly through Synapse's native background scheduler. The sweep reads persisted
-`m.room.redaction` events carrying `io.telecrypt.media_id` from Synapse's own event store,
-within the last 30 days by default (`redaction_lookback_days`), using the same query on
-SQLite and PostgreSQL. There is no separate journal, cursor or
-module-owned persistent file. Every deletion rechecks the local sender, target room and
-sender, and uploader metadata. It removes thumbnails with error reporting before
-calling stock `MediaRepository.delete_local_media_ids`, preserving uploader metadata
-for an ownership-verified retry if thumbnail cleanup fails.
-The original, thumbnail directory and metadata must all be absent before reporting success.
-Uploader metadata is required: sender/target matching alone cannot authorize orphan-file
-cleanup after the uploader row has disappeared.
-An authenticated uploader can also delete unattached local media with
+All file deletion, including cancelled uploads, uses the synchronous owner-only endpoint first.
+Only after physical deletion succeeds does the client redact the attachment event. There is no
+redaction hook, event-store scanner, background deletion queue or nightly media sweep. Thumbnails
+are removed before stock Synapse removes uploader metadata, keeping failed deletions retryable.
+The original bytes, thumbnails and metadata must be absent before success is returned.
+An authenticated uploader deletes local media with
 `DELETE /_matrix/client/unstable/io.telecrypt/media/{media_id}`. Synapse authenticates
 an ordinary Matrix user token; only the exact stored uploader may delete it. The endpoint
 uses the same verified original/thumbnail deletion helper: owner success is 200, another
@@ -96,7 +84,7 @@ the public client path above to it. Admin paths remain private.
 
 Janitor requires `MAS_ADMIN_URL`. Plan requires `MAS_INTERNAL_URL` for ordinary OIDC calls.
 Both point at the Matrix host's private ingress. Plan has no administrative
-credentials. The module needs only `redaction_lookback_days` under `modules[].config`;
+credentials. The module needs only `message_rates.free` and `message_rates.paid`, each with `per_second` and `burst_count`, under `modules[].config`;
 set `modules[].module` to `tc_controller.TcController` and `max_upload_size: 128M`.
 Salt verifies and extracts the published wheel and mounts it read-only into pinned stock
 Synapse with `PYTHONPATH` pointing at that directory. Nothing is built on deployment VMs.

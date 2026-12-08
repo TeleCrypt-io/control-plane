@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/TeleCrypt-io/controlplane/internal/httpdiag"
@@ -23,29 +22,9 @@ type LifecycleAction struct {
 	DueAt  time.Time `json:"due_at"`
 }
 
-type DigestCursor struct {
-	CreatedAt time.Time `json:"created_at"`
-	EmailID   string    `json:"email_id"`
-}
-
-func (c DigestCursor) Valid() bool {
-	if c.CreatedAt.IsZero() || len(c.EmailID) != 26 || c.EmailID[0] > '7' {
-		return false
-	}
-	const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-	for _, r := range c.EmailID {
-		if !strings.ContainsRune(alphabet, r) {
-			return false
-		}
-	}
-	return true
-}
-
 type cashierAPI interface {
 	LifecycleActions(context.Context) ([]LifecycleAction, error)
 	FinishRemoval(context.Context, string) (bool, error)
-	JanitorDigestCursor(context.Context) (DigestCursor, bool, error)
-	SetJanitorDigestCursor(context.Context, DigestCursor) error
 }
 
 type CashierClient struct {
@@ -76,11 +55,6 @@ type actionResult struct {
 	Applied bool `json:"applied"`
 }
 
-type cursorResult struct {
-	Found  bool          `json:"found"`
-	Cursor *DigestCursor `json:"cursor,omitempty"`
-}
-
 func (c *CashierClient) LifecycleActions(ctx context.Context) ([]LifecycleAction, error) {
 	var actions []LifecycleAction
 	err := c.do(ctx, http.MethodGet, "/actions", nil, &actions)
@@ -91,24 +65,6 @@ func (c *CashierClient) FinishRemoval(ctx context.Context, mxid string) (bool, e
 	var result actionResult
 	err := c.do(ctx, http.MethodPost, "/finish-removal", accountRequest{MXID: mxid}, &result)
 	return result.Applied, err
-}
-
-func (c *CashierClient) JanitorDigestCursor(ctx context.Context) (DigestCursor, bool, error) {
-	var result cursorResult
-	if err := c.do(ctx, http.MethodGet, "/digest-cursor", nil, &result); err != nil {
-		return DigestCursor{}, false, err
-	}
-	if !result.Found {
-		return DigestCursor{}, false, nil
-	}
-	if result.Cursor == nil {
-		return DigestCursor{}, false, fmt.Errorf("Cashier returned a missing digest cursor")
-	}
-	return *result.Cursor, true, nil
-}
-
-func (c *CashierClient) SetJanitorDigestCursor(ctx context.Context, cursor DigestCursor) error {
-	return c.do(ctx, http.MethodPut, "/digest-cursor", cursor, nil)
 }
 
 func (c *CashierClient) do(ctx context.Context, method, path string, input, output any) error {

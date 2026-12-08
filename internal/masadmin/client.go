@@ -1,36 +1,5 @@
-// Package masadmin is a client for MAS 1.23.0's admin API used by Janitor and Plan.
-// The paths, authentication, response fields, and pagination below implement MAS's current
-// admin API contract:
-//
-//   - crates/router/src/endpoints.rs — OAuth2TokenEndpoint's path is "/oauth2/token" (same
-//     no-/auth-prefix convention used by the MAS internal origin).
-//   - crates/handlers/src/oauth2/token.rs (client_credentials_grant) and
-//     crates/axum-utils/src/client_authorization.rs (Credentials::verify) — client_credentials
-//     authentication is checked against the client's *registered* token_endpoint_auth_method:
-//     ClientSecretPost only matches a client configured for client_secret_post, ClientSecretBasic
-//     only matches one configured for client_secret_basic. The admin client here is provisioned
-//     as client_secret_basic, so sending the secret in the POST body instead of the Authorization
-//     header fails with invalid_client. This client always sends HTTP Basic.
-//   - crates/handlers/src/admin/mod.rs — the whole admin API is mounted at "/api/admin/v1".
-//   - crates/handlers/src/admin/call_context.rs — every admin endpoint requires a bearer token
-//     whose session scope contains "urn:mas:admin".
-//   - crates/handlers/src/admin/v1/users/list.rs — GET /api/admin/v1/users returns User
-//     resources with username, created_at, locked_at, and deactivated_at. No email field on User
-//     itself — see user_emails below for email presence.
-//   - crates/handlers/src/admin/v1/users/lock.rs — POST
-//     /api/admin/v1/users/{ulid}/lock changes the reversible account lock. Janitor deliberately
-//     has no unlock capability; Plan has no MAS-admin capability.
-//   - crates/handlers/src/admin/v1/users/deactivate.rs — POST
-//     /api/admin/v1/users/{ulid}/deactivate schedules permanent account cleanup.
-//   - crates/handlers/src/admin/v1/user_emails/list.rs — GET /api/admin/v1/user-emails returns
-//     UserEmail resources: {created_at, user_id, email}. Supports filter[user]=<ulid> but is also
-//     listable unfiltered, so ListUserEmails fetches the whole list once per sweep and the caller
-//     builds a user_id set locally, rather than this client issuing one filtered query per user.
-//   - crates/handlers/src/admin/params.rs, crates/handlers/src/admin/response.rs — cursor
-//     pagination: page[first]=N to page forward, page[after]=<cursor> to continue (the cursor is
-//     just the previous page's last resource ID); count=false skips MAS's incidental COUNT(*)
-//     query since this client never needs a total; a response's "links.next" key is present iff
-//     there is a next page.
+// Package masadmin implements MAS account listing and permanent deactivation for Janitor.
+// It uses the native admin API with ordinary client-credentials authentication.
 package masadmin
 
 import (

@@ -44,7 +44,7 @@ from twisted.web.resource import Resource
 from twisted.web.server import Site
 from twisted.web.http_headers import Headers
 from tc_controller import (
-    TcController, MAX_MEDIA_BYTES, MEDIA_ID_KEY, VAULT_TYPE, VAULT_STATE_KEY,
+    TcController, MAX_MEDIA_BYTES, VAULT_TYPE, VAULT_STATE_KEY,
     VAULT_ENABLED, OWNER_MEDIA_PATH, OwnerMediaResource,
 )
 
@@ -73,7 +73,7 @@ class Fixture:
                 connection.cursor().execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(self.pg_database)))
             finally:
                 connection.close()
-        self.module_config = {}
+        self.module_config = {"message_rates": {"free": {"per_second": 0.25, "burst_count": 7}, "paid": {"per_second": 2.0, "burst_count": 23}}}
 
     def pg_connection(self):
         import psycopg2
@@ -110,11 +110,7 @@ class Fixture:
         self.api = self.hs.get_module_api()
         assert type(self.api) is ModuleApi
         self.store = self.hs.get_datastores().main
-        if retry_interval_ms is None:
-            self.module = TcController(self.module_config, self.api)
-        else:
-            with patch.object(tc_controller, "NIGHTLY_INTERVAL_MS", retry_interval_ms):
-                self.module = TcController(self.module_config, self.api)
+        self.module = TcController(self.module_config, self.api)
         self.callbacks = self.hs.get_module_api_callbacks()
         self.repo = self.hs.get_media_repository()
         self.clock = self.hs.get_clock()
@@ -126,12 +122,6 @@ class Fixture:
             await self.clock.sleep(Duration(seconds=0.05))
         raise AssertionError("Timed out waiting for background operation")
 
-    async def wait_deleted(self, media_id):
-        for _ in range(160):
-            if await self.store.get_local_media(media_id) is None:
-                return
-            await self.clock.sleep(Duration(seconds=0.05))
-        raise AssertionError("Timed out waiting for media deletion")
 
     async def room(self, user=OWNER, vault=False):
         return (await self.hs.get_room_creation_handler().create_room(
@@ -152,14 +142,7 @@ class Fixture:
         media_id = str(mxc).rsplit("/", 1)[-1]
         return media_id
 
-    async def redact(self, room, target, media_id, user=OWNER):
-        return await self.send(room, user, "m.room.redaction", {
-            "redacts": target.event_id, MEDIA_ID_KEY: media_id,
-        }, redacts=target.event_id)
 
-    async def idle_deletions(self):
-        await self.clock.sleep(Duration(seconds=0.1))
-        await self.wait(lambda: not self.module._deleting)
 
     def thumbnail(self, media_id):
         directory = pathlib.Path(self.repo.filepaths.local_media_thumbnail_dir(media_id))
@@ -184,11 +167,11 @@ async def test_01_native_registration_and_configuration(f):
     assert type(f.api) is ModuleApi
     for value in (0, -1, True, "30"):
         try:
-            TcController({"redaction_lookback_days": value}, f.api)
-        except ValueError:
+            TcController({"message_rates": {"free": {"per_second": value, "burst_count": 10}}}, f.api)
+        except (ValueError, KeyError):
             pass
         else:
-            raise AssertionError("Invalid lookback accepted")
+            raise AssertionError("Invalid rate accepted")
 
 
 async def test_02_native_upload_capability_size_and_rates(f):
@@ -202,7 +185,7 @@ async def test_02_native_upload_capability_size_and_rates(f):
     with patch.object(f.api, "get_userinfo_by_id", side_effect=RuntimeError("lookup unavailable")):
         assert not await callback(OWNER, 1)
     rates = f.callbacks.ratelimit.get_ratelimit_override_for_user
-    for user, expected in ((FREE, (0.5, 10)), (OWNER, (1.0, 20)), (QUOTA, (1.0, 20))):
+    for user, expected in ((FREE, (0.25, 7)), (OWNER, (2.0, 23)), (QUOTA, (2.0, 23))):
         rate = await rates(user, "room_message")
         assert (rate.per_second, rate.burst_count) == expected
     assert await rates(OWNER, "registration") is None
@@ -245,117 +228,9 @@ async def test_03_real_room_creation_vault_conversion_and_e2ee(f):
     assert await f.module.user_may_create_room(FREE, {"initial_state": [VAULT]}) != NOT_SPAM
 
 
-async def test_06_owner_redaction_physically_deletes_then_accounts(f):
-    room = await f.room()
-    target = await f.send(room)
-    media_id = await f.upload()
-    thumbnail = f.thumbnail(media_id)
-    redaction = await f.redact(room, target, media_id)
-    await f.wait_deleted(media_id)
-    await f.idle_deletions()
-    assert await f.store.get_event(redaction.event_id) is not None
-    assert await f.store.get_local_media(media_id) is None
-    assert not pathlib.Path(f.repo.filepaths.local_media_filepath(media_id)).exists()
-    assert not thumbnail.exists()
-    # Duplicate delivery is harmless once metadata is gone.
-    await f.module.on_new_event(redaction, {})
 
 
-async def test_07_admin_redaction_cannot_delete_another_upload(f):
-    room = await f.room(OTHER)
-    # Room owner is an admin; owner of uploaded bytes is a normal joined member.
-    await f.hs.get_room_member_handler().update_membership(create_requester(OTHER), UserID.from_string(OWNER), room, "invite", ratelimit=False)
-    await f.hs.get_room_member_handler().update_membership(create_requester(OWNER), UserID.from_string(OWNER), room, "join", ratelimit=False)
-    target = await f.send(room, OWNER)
-    media_id = await f.upload(OWNER)
-    await f.redact(room, target, media_id, user=OTHER)
-    # Even an admin's OWN event carrying somebody else's media ID cannot delete it.
-    admin_target = await f.send(room, OTHER)
-    await f.redact(room, admin_target, media_id, user=OTHER)
-    await f.clock.sleep(Duration(seconds=0.1))
-    assert await f.store.get_local_media(media_id) is not None
-    assert pathlib.Path(f.repo.filepaths.local_media_filepath(media_id)).exists()
-    await f.module.sweep_redactions()
-    assert await f.store.get_local_media(media_id) is not None
-    assert pathlib.Path(f.repo.filepaths.local_media_filepath(media_id)).exists()
 
-
-async def test_08_invalid_ids_url_previews_and_cross_room_are_rejected(f):
-    room = await f.room()
-    media_id = await f.upload()
-    target = await f.send(room)
-    for value in ("../" + media_id, media_id + "/x", media_id + "\n", "mxc://test/" + media_id, "2026-12-06_" + "A" * 16, ""):
-        await f.redact(room, target, value)
-    # A syntactically ordinary ID is still rejected if metadata marks it as a preview.
-    preview = "P" * 24
-    await f.store.store_local_media(media_id=preview, media_type="image/png", time_now_ms=f.clock.time_msec(), upload_name="private", media_length=1, user_id=UserID.from_string(OWNER), url_cache="https://private.invalid", sha256="00")
-    await f.redact(room, target, preview)
-    other_room = await f.room()
-    # Invoke the callback with an event that targets another room; database verification
-    # must independently reject it even if no native event-auth path admitted it.
-    event_dict = {"type": "m.room.redaction", "room_id": other_room, "sender": OWNER,
-                  "content": {"redacts": target.event_id, MEDIA_ID_KEY: media_id},
-                  "auth_events": [], "prev_events": [], "depth": 1,
-                  "origin_server_ts": 1, "hashes": {}, "signatures": {}}
-    bogus = make_event_from_dict(event_dict, RoomVersions.V11)
-    await f.module.on_new_event(bogus, {})
-    remote = make_event_from_dict({**event_dict, "room_id": room, "sender": "@remote:elsewhere"}, RoomVersions.V11)
-    await f.module.on_new_event(remote, {})
-    soft_failed = make_event_from_dict({**event_dict, "room_id": room}, RoomVersions.V11)
-    soft_failed.internal_metadata.soft_failed = True
-    await f.module.on_new_event(soft_failed, {})
-    assert await f.store.get_local_media(media_id) is not None
-    assert await f.store.get_local_media(preview) is not None
-
-
-async def test_09_disk_failure_retries_from_persisted_redaction(f):
-    room = await f.room()
-    media_id = await f.upload()
-    target = await f.send(room)
-    original = pathlib.Path(f.repo.filepaths.local_media_filepath(media_id))
-    thumbnail = f.thumbnail(media_id)
-    real_remove = os.remove
-
-    def fail_original(path, *args, **kwargs):
-        if pathlib.Path(path) == original:
-            raise PermissionError("Injected original removal failure")
-        return real_remove(path, *args, **kwargs)
-
-    with patch("synapse.media.media_repository.os.remove", side_effect=fail_original):
-        await f.redact(room, target, media_id)
-        await f.idle_deletions()
-        await f.module.sweep_redactions()
-    assert original.exists() and await f.store.get_local_media(media_id) is not None
-    await f.module.sweep_redactions()
-    assert not original.exists() and not thumbnail.exists()
-    assert await f.store.get_local_media(media_id) is None
-
-
-async def test_09_thumbnail_unlink_failure_preserves_uploader_for_retry(f):
-    room = await f.room()
-    media_id = await f.upload()
-    target = await f.send(room)
-    original = pathlib.Path(f.repo.filepaths.local_media_filepath(media_id))
-    thumbnail = f.thumbnail(media_id)
-    real_unlink = os.unlink
-
-    def fail_thumbnail(path, *args, **kwargs):
-        if os.fsdecode(path) == "thumbnail":
-            raise PermissionError("Injected thumbnail unlink failure")
-        return real_unlink(path, *args, **kwargs)
-
-    with patch("shutil.os.unlink", side_effect=fail_thumbnail):
-        await f.redact(room, target, media_id)
-        await f.idle_deletions()
-        await f.module.sweep_redactions()
-        media = await f.store.get_local_media(media_id)
-        assert media is not None and media.user_id == OWNER
-        assert original.exists() and (thumbnail / "thumbnail").exists()
-
-    await f.module.sweep_redactions()
-    assert not original.exists() and not thumbnail.exists()
-    assert await f.store.get_local_media(media_id) is None
-    await f.module.sweep_redactions()
 
 
 async def test_11_real_http_upload_gating_and_async_upload(f):
@@ -397,70 +272,11 @@ async def test_11_real_http_upload_gating_and_async_upload(f):
         await listener.stopListening()
 
 
-async def test_12_startup_recovers_crash_before_callback(f):
-    room = await f.room()
-    media_id = await f.upload()
-    target = await f.send(room)
-    thumbnail = f.thumbnail(media_id)
-    # Persist a real, authorized event but simulate death before callback delivery.
-    with patch.object(f.callbacks.third_party_event_rules, "_on_new_event_callbacks", []):
-        redaction = await f.redact(room, target, media_id)
-        await f.idle_deletions()
-    assert await f.store.get_event(redaction.event_id) is not None
-    assert await f.store.get_local_media(media_id) is not None
-    await f.hs.shutdown()
-    f.start()
-    await f.wait_deleted(media_id)
-    await f.idle_deletions()
-    assert await f.store.get_local_media(media_id) is None
-    assert not pathlib.Path(f.repo.filepaths.local_media_filepath(media_id)).exists()
-    assert not thumbnail.exists()
-
-
-async def test_13_native_nightly_loop_recovers_without_manual_sweep(f):
-    await f.hs.shutdown()
-    # The real native scheduler runs before the five-second startup pass.
-    f.start(retry_interval_ms=500)
-    room = await f.room()
-    media_id = await f.upload()
-    target = await f.send(room)
-    thumbnail = f.thumbnail(media_id)
-    with patch.object(f.callbacks.third_party_event_rules, "_on_new_event_callbacks", []):
-        await f.redact(room, target, media_id)
-        await f.idle_deletions()
-    await f.wait_deleted(media_id)
-    await f.idle_deletions()
-    assert await f.store.get_local_media(media_id) is None
-    assert not pathlib.Path(f.repo.filepaths.local_media_filepath(media_id)).exists()
-    assert not thumbnail.exists()
-
-
-async def test_14_missing_uploader_metadata_does_not_authorize_foreign_cleanup(f):
-    room = await f.room(OTHER)
-    target = await f.send(room, OTHER)
-    media_id = await f.upload(OWNER)
-    thumbnail = f.thumbnail(media_id)
-    # Model an orphan whose uploader row was already lost by stock deletion.
-    # A room admin can claim its ID on a redaction of their own event, but that
-    # proves no ownership of the orphan bytes and must never authorize cleanup.
-    await f.store.delete_remote_media("test", media_id)
-    await f.redact(room, target, media_id, user=OTHER)
-    await f.idle_deletions()
-    await f.module.sweep_redactions()
-    assert pathlib.Path(f.repo.filepaths.local_media_filepath(media_id)).exists()
-    assert thumbnail.exists()
-
-
-async def test_15_no_journal_or_cursor_file(f):
-    # Module config contains no writable path; only Synapse itself writes files.
-    assert not f.module_config
-    assert {p.name for p in f.root.iterdir()} <= {
-        "signing.key", "test.db", "test.db-wal", "test.db-shm", "media",
-    }
 
 
 
-from tc_controller.tests.owner_media import test_10_redaction_recovery_is_bounded, test_16_owner_delete_uses_native_auth_and_ownership
+
+from tc_controller.tests.owner_media import test_16_owner_delete_uses_native_auth_and_ownership, test_17_synchronous_delete_failure_and_retry
 
 async def main(reactor):
     logging.basicConfig(level=logging.ERROR)

@@ -1,7 +1,6 @@
 package config
 
 import (
-	"os"
 	"strings"
 	"testing"
 )
@@ -108,23 +107,7 @@ func TestLoadPlanRequiresValidHostnameAndBillingEnvironment(t *testing.T) {
 			}
 		})
 	}
-	setRequiredPlanEnv(t)
-	t.Setenv("BILLING_ENV", "test")
-	if _, err := LoadPlan(); err == nil || !strings.Contains(err.Error(), "BILLING_ENV") {
-		t.Fatal("LoadPlan accepted legacy BILLING_ENV override")
-	}
-	if err := os.Unsetenv("BILLING_ENV"); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"DODO_API_URL", "DODO_MODE", "DODO_API_KEY", "DODO_WEBHOOK_SECRET"} {
-		t.Run(name, func(t *testing.T) {
-			setRequiredPlanEnv(t)
-			t.Setenv(name, "ambient-value")
-			if _, err := LoadPlan(); err == nil || !strings.Contains(err.Error(), name) {
-				t.Fatalf("LoadPlan accepted ambient Dodo setting %s", name)
-			}
-		})
-	}
+
 }
 
 func TestLoadPlanRequiresValidMASInternalURL(t *testing.T) {
@@ -186,18 +169,6 @@ func TestLoadPlanRejectsShortPlanSessionKey(t *testing.T) {
 	}
 }
 
-func TestLoadPlanRejectsOtherServicesCashierTokens(t *testing.T) {
-	for _, name := range []string{"CASHIER_JANITOR_TOKEN", "CASHIER_SYNAPSE_TOKEN"} {
-		t.Run(name, func(t *testing.T) {
-			setRequiredPlanEnv(t)
-			t.Setenv(name, testJanitorToken)
-			if _, err := LoadPlan(); err == nil || !strings.Contains(err.Error(), name) {
-				t.Fatalf("LoadPlan accepted another service credential %s", name)
-			}
-		})
-	}
-}
-
 func TestLoadPlanRejectsSurroundingWhitespaceInSecrets(t *testing.T) {
 	for _, name := range []string{"MAS_OIDC_CLIENT_ID", "MAS_OIDC_CLIENT_SECRET", "PLAN_SESSION_KEY"} {
 		t.Run(name, func(t *testing.T) {
@@ -211,14 +182,6 @@ func TestLoadPlanRejectsSurroundingWhitespaceInSecrets(t *testing.T) {
 				t.Fatalf("LoadPlan error = %v, want %s whitespace rejection", err, name)
 			}
 		})
-	}
-}
-
-func TestLoadPlanRejectsLegacySessionKeyName(t *testing.T) {
-	setRequiredPlanEnv(t)
-	t.Setenv("SESSION_KEY", strings.Repeat("s", 32))
-	if _, err := LoadPlan(); err == nil || !strings.Contains(err.Error(), "SESSION_KEY") {
-		t.Fatalf("LoadPlan error = %v, want legacy SESSION_KEY rejection", err)
 	}
 }
 
@@ -286,18 +249,6 @@ func TestLoadJanitorRequiresItsOwnCashierToken(t *testing.T) {
 			t.Setenv("CASHIER_JANITOR_TOKEN", value)
 			if _, err := LoadJanitor(); err == nil || !strings.Contains(err.Error(), "CASHIER_JANITOR_TOKEN") {
 				t.Fatalf("LoadJanitor accepted invalid token %q", value)
-			}
-		})
-	}
-}
-
-func TestLoadJanitorRejectsOtherServicesCashierTokens(t *testing.T) {
-	for _, name := range []string{"CASHIER_PLAN_TOKEN", "CASHIER_SYNAPSE_TOKEN"} {
-		t.Run(name, func(t *testing.T) {
-			setRequiredJanitorEnv(t)
-			t.Setenv(name, testPlanToken)
-			if _, err := LoadJanitor(); err == nil || !strings.Contains(err.Error(), name) {
-				t.Fatalf("LoadJanitor accepted another service credential %s", name)
 			}
 		})
 	}
@@ -403,18 +354,6 @@ func TestLoadJanitorUsesProductionBillingProfileWithoutDatabase(t *testing.T) {
 	t.Setenv("JANITOR_DB_URL", "")
 	if _, err := LoadJanitor(); err != nil {
 		t.Fatalf("LoadJanitor in production: %v", err)
-	}
-}
-
-func TestLoadPlanRejectsMASAdminEnvironment(t *testing.T) {
-	for _, name := range []string{"MAS_ADMIN_CLIENT_ID", "MAS_ADMIN_CLIENT_SECRET"} {
-		t.Run(name, func(t *testing.T) {
-			setRequiredPlanEnv(t)
-			t.Setenv(name, "privileged-value")
-			if _, err := LoadPlan(); err == nil || !strings.Contains(err.Error(), name) {
-				t.Fatalf("LoadPlan = %v, want rejected %s", err, name)
-			}
-		})
 	}
 }
 

@@ -22,7 +22,6 @@ type Config struct {
 
 type masAdminClient interface {
 	ListUsers(context.Context) ([]masadmin.User, error)
-	ListUserEmails(context.Context) ([]masadmin.UserEmail, error)
 }
 
 type masRemovalClient interface {
@@ -54,13 +53,9 @@ func (s *Sweeper) Sweep(ctx context.Context) error {
 		failures = errors.Join(failures, s.sweepAuthoritativeLifecycle(ctx, users))
 	}
 	if err == nil && s.cfg.OperatorEmail != "" {
-		emails, emailErr := s.mas.ListUserEmails(ctx)
-		if emailErr != nil {
-			failures = errors.Join(failures, httpdiag.WrapCause("janitor: list user emails failed", emailErr))
-		} else {
-			failures = errors.Join(failures, s.sweepDigest(ctx, users, emails))
-		}
+		failures = errors.Join(failures, s.sweepDigest(ctx, users))
 	}
+
 	return failures
 }
 
@@ -128,113 +123,33 @@ func (s *Sweeper) mxid(username string) string {
 	return fmt.Sprintf("@%s:%s", username, s.cfg.ServerName)
 }
 
-func (s *Sweeper) sweepDigest(ctx context.Context, users []masadmin.User, emails []masadmin.UserEmail) error {
-	if s.cfg.OperatorEmail == "" {
-		return nil
-	}
-	cursor, found, err := s.cashier.JanitorDigestCursor(ctx)
-	if err != nil {
-		return httpdiag.WrapCause("digest cursor read failed", err)
-	}
-	if !found {
-		cursor = DigestCursor{CreatedAt: time.Unix(0, 0).UTC()}
-	} else if !cursor.Valid() {
-		return fmt.Errorf("digest cursor is invalid")
-	}
-	usersByID := make(map[string]masadmin.User, len(users))
+// The daily schedule owns delivery. Every run reports all accounts created in the
+// last 24 hours, including accounts without any email address.
+func (s *Sweeper) sweepDigest(ctx context.Context, users []masadmin.User) error {
+	now := time.Now()
+	var candidates []masadmin.User
 	for _, user := range users {
-		if !validEventID(user.ID) || user.Username == "" || user.CreatedAt.IsZero() {
-			return fmt.Errorf("digest user snapshot is invalid")
+		if !user.CreatedAt.Before(now.Add(-24*time.Hour)) && !user.CreatedAt.After(now) {
+			candidates = append(candidates, user)
 		}
-		usersByID[user.ID] = user
-	}
-	after := func(at time.Time, id string) bool {
-		return at.After(cursor.CreatedAt) || (at.Equal(cursor.CreatedAt) && id > cursor.EmailID)
-	}
-	before := func(a, b masadmin.UserEmail) bool {
-		return a.CreatedAt.Before(b.CreatedAt) || (a.CreatedAt.Equal(b.CreatedAt) && a.ID < b.ID)
-	}
-	first := make(map[string]masadmin.UserEmail)
-	var high masadmin.UserEmail
-	for _, email := range emails {
-		if !validEventID(email.ID) || !validEventID(email.UserID) || email.CreatedAt.IsZero() {
-			return fmt.Errorf("digest email snapshot is invalid")
-		}
-		if after(email.CreatedAt, email.ID) {
-			if _, ok := usersByID[email.UserID]; !ok {
-				return fmt.Errorf("digest snapshots disagree")
-			}
-			if high.ID == "" || before(high, email) {
-				high = email
-			}
-		}
-		if old, ok := first[email.UserID]; !ok || before(email, old) {
-			first[email.UserID] = email
-		}
-	}
-	type candidate struct {
-		mxid          string
-		userCreatedAt time.Time
-		email         masadmin.UserEmail
-	}
-	candidates := make([]candidate, 0)
-	for userID, email := range first {
-		if !after(email.CreatedAt, email.ID) {
-			continue
-		}
-		user, ok := usersByID[userID]
-		if !ok {
-			return fmt.Errorf("digest snapshots disagree")
-		}
-		mxid := s.mxid(user.Username)
-		if mxid == "" {
-			return fmt.Errorf("digest user identity is invalid")
-		}
-		candidates = append(candidates, candidate{mxid: mxid, userCreatedAt: user.CreatedAt, email: email})
 	}
 	if len(candidates) == 0 {
-		if high.ID != "" {
-			if err := s.cashier.SetJanitorDigestCursor(ctx, DigestCursor{CreatedAt: high.CreatedAt, EmailID: high.ID}); err != nil {
-				return httpdiag.WrapCause("digest cursor advance failed", err)
-			}
-		}
 		return nil
 	}
-	sort.Slice(candidates, func(i, j int) bool { return before(candidates[i].email, candidates[j].email) })
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].CreatedAt.Before(candidates[j].CreatedAt) })
 	var body strings.Builder
-	fmt.Fprintf(&body, "%d new human sign-up(s) awaiting review:\r\n\r\n", len(candidates))
-	for _, candidate := range candidates {
-		fmt.Fprintf(&body, "%s  created %s\r\n", candidate.mxid, candidate.userCreatedAt.Format(time.RFC3339))
+	fmt.Fprintf(&body, "%d new sign-up(s) in the last 24 hours:\r\n\r\n", len(candidates))
+	for _, user := range candidates {
+		fmt.Fprintf(&body, "%s  created %s\r\n", s.mxid(user.Username), user.CreatedAt.Format(time.RFC3339))
 	}
-	if err := s.mailer.Send(ctx, s.cfg.OperatorEmail, fmt.Sprintf("TeleCrypt.io: %d new sign-up(s) awaiting review", len(candidates)), body.String()); err != nil {
+	if err := s.mailer.Send(ctx, s.cfg.OperatorEmail, fmt.Sprintf("TeleCrypt.io: %d new sign-up(s)", len(candidates)), body.String()); err != nil {
 		return httpdiag.WrapCause("notification delivery failed", err)
-	}
-	if high.ID != "" {
-		if err := s.cashier.SetJanitorDigestCursor(ctx, DigestCursor{CreatedAt: high.CreatedAt, EmailID: high.ID}); err != nil {
-			return httpdiag.WrapCause("digest cursor advance failed", err)
-		}
 	}
 	return nil
 }
 
-func validEventID(value string) bool {
-	if len(value) != 26 || value[0] > '7' {
-		return false
-	}
-	const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-	for _, r := range value {
-		if !strings.ContainsRune(alphabet, r) {
-			return false
-		}
-	}
-	return true
-}
-
 // Managed identities are configured by exact environment MXID, independent of billing state.
 func (s *Sweeper) protected(mxid string) bool {
-	if mxid == "@cashier-admin:"+s.cfg.ServerName {
-		return true
-	}
 	for _, protected := range s.cfg.ProtectedMXIDs {
 		if mxid == protected {
 			return true

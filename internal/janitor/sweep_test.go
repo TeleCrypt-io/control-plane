@@ -36,8 +36,6 @@ type fakeCashier struct {
 	actions []LifecycleAction
 	calls   int
 	fail    bool
-	cursor  DigestCursor
-	found   bool
 }
 
 func (c *fakeCashier) LifecycleActions(context.Context) ([]LifecycleAction, error) {
@@ -50,14 +48,6 @@ func (c *fakeCashier) FinishRemoval(context.Context, string) (bool, error) {
 	}
 	c.actions = nil
 	return true, nil
-}
-func (c *fakeCashier) JanitorDigestCursor(context.Context) (DigestCursor, bool, error) {
-	return c.cursor, c.found, nil
-}
-func (c *fakeCashier) SetJanitorDigestCursor(_ context.Context, cursor DigestCursor) error {
-	c.cursor = cursor
-	c.found = true
-	return nil
 }
 
 type fakeMailer struct {
@@ -93,27 +83,23 @@ func TestRemovalRetriesDeactivationAndCompletion(t *testing.T) {
 		t.Fatalf("retry failed: %v", err)
 	}
 }
-func TestCashierAdminAlwaysProtected(t *testing.T) {
+func TestConfiguredAccountProtected(t *testing.T) {
 	mas := &fakeMAS{users: []masadmin.User{{ID: "01J00000000000000000000001", Username: "cashier-admin", CreatedAt: time.Now()}}}
 	cashier := &fakeCashier{actions: []LifecycleAction{{MXID: "@cashier-admin:test", Action: "finish_removal"}}}
-	if err := NewLifecycleSweeper(mas, cashier, &fakeMailer{}, Config{ServerName: "test"}).Sweep(context.Background()); err != nil || mas.calls != 0 || cashier.calls != 0 {
+	if err := NewLifecycleSweeper(mas, cashier, &fakeMailer{}, Config{ServerName: "test", ProtectedMXIDs: []string{"@cashier-admin:test"}}).Sweep(context.Background()); err != nil || mas.calls != 0 || cashier.calls != 0 {
 		t.Fatal("Cashier admin was not protected")
 	}
 }
-func TestDigestAdvancesOnlyAfterDelivery(t *testing.T) {
+func TestDigestCountsAllRecentAccountsAndRetriesDelivery(t *testing.T) {
 	now := time.Now()
-	mas := &fakeMAS{users: []masadmin.User{{ID: "01J00000000000000000000001", Username: "new", CreatedAt: now}}, emails: []masadmin.UserEmail{{ID: "01J00000000000000000000002", UserID: "01J00000000000000000000001", CreatedAt: now}}}
-	cashier := &fakeCashier{}
+	mas := &fakeMAS{users: []masadmin.User{{Username: "email-less", CreatedAt: now}, {Username: "old", CreatedAt: now.Add(-25 * time.Hour)}}}
 	mail := &fakeMailer{fail: true}
-	s := NewLifecycleSweeper(mas, cashier, mail, Config{ServerName: "test", OperatorEmail: "operator@test"})
-	if s.Sweep(context.Background()) == nil || cashier.found {
-		t.Fatal("failed digest advanced cursor")
+	sweeper := NewLifecycleSweeper(mas, &fakeCashier{}, mail, Config{ServerName: "test", OperatorEmail: "operator@test"})
+	if sweeper.Sweep(context.Background()) == nil {
+		t.Fatal("delivery failure hidden")
 	}
 	mail.fail = false
-	if err := s.Sweep(context.Background()); err != nil || !cashier.found || !strings.Contains(mail.body, "@new:test") {
-		t.Fatalf("digest failed: %v", err)
-	}
-	if err := s.Sweep(context.Background()); err != nil || mail.calls != 2 {
-		t.Fatal("digest was repeated")
+	if err := sweeper.Sweep(context.Background()); err != nil || !strings.Contains(mail.body, "@email-less:test") || strings.Contains(mail.body, "@old:test") || mail.calls != 2 {
+		t.Fatal("wrong digest", err)
 	}
 }

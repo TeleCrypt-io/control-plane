@@ -27,9 +27,6 @@ type JanitorConfig struct {
 }
 
 func LoadJanitor() (*JanitorConfig, error) {
-	if err := rejectServiceTokens("Janitor", "CASHIER_PLAN_TOKEN", "CASHIER_SYNAPSE_TOKEN"); err != nil {
-		return nil, err
-	}
 	serverName, _, _, err := loadBillingIdentity()
 	if err != nil {
 		return nil, err
@@ -122,9 +119,6 @@ type PlanConfig struct {
 }
 
 func LoadPlan() (*PlanConfig, error) {
-	if err := rejectServiceTokens("Plan", "CASHIER_JANITOR_TOKEN", "CASHIER_SYNAPSE_TOKEN"); err != nil {
-		return nil, err
-	}
 	serverName, billingEnvironment, endpoints, err := loadBillingIdentity()
 	if err != nil {
 		return nil, err
@@ -143,14 +137,6 @@ func LoadPlan() (*PlanConfig, error) {
 		MASClientSecret:    os.Getenv("MAS_OIDC_CLIENT_SECRET"),
 		PlanSessionKey:     os.Getenv("PLAN_SESSION_KEY"),
 		BillingPortalURL:   os.Getenv("PLAN_BILLING_PORTAL_URL"),
-	}
-	if _, present := os.LookupEnv("SESSION_KEY"); present {
-		return nil, fmt.Errorf("SESSION_KEY must be unset; use PLAN_SESSION_KEY")
-	}
-	for _, key := range []string{"MAS_ADMIN_CLIENT_ID", "MAS_ADMIN_CLIENT_SECRET"} {
-		if _, present := os.LookupEnv(key); present {
-			return nil, fmt.Errorf("%s must be unset for Plan", key)
-		}
 	}
 	required := []envValue{
 		{"MAS_OIDC_CLIENT_ID", c.MASClientID}, {"MAS_OIDC_CLIENT_SECRET", c.MASClientSecret},
@@ -193,15 +179,6 @@ func loadCashierServiceToken(name string) (string, error) {
 		}
 	}
 	return value, nil
-}
-
-func rejectServiceTokens(service string, names ...string) error {
-	for _, name := range names {
-		if _, present := os.LookupEnv(name); present {
-			return fmt.Errorf("%s must be unset for %s", name, service)
-		}
-	}
-	return nil
 }
 
 const (
@@ -294,18 +271,6 @@ func loadBillingIdentity() (string, string, backendEndpoints, error) {
 	}
 	if billingEnvironment != "test" && billingEnvironment != "live" {
 		return "", "", backendEndpoints{}, fmt.Errorf("invalid SERVER_NAME/BILLING_ENVIRONMENT profile")
-	}
-	if _, present := os.LookupEnv("BILLING_ENV"); present {
-		return "", "", backendEndpoints{}, fmt.Errorf("BILLING_ENV must be unset")
-	}
-	for _, key := range []string{
-		"DODO_ENVIRONMENT", "DODO_MODE", "DODO_BASE_URL", "DODO_API_URL", "DODO_API_BASE_URL",
-		"DODO_CHECKOUT_URL", "DODO_PORTAL_URL", "DODO_API_KEY", "DODO_API_TOKEN",
-		"DODO_WEBHOOK_SECRET", "DODO_SIGNING_SECRET", "DODO_PRODUCT_ID",
-	} {
-		if _, present := os.LookupEnv(key); present {
-			return "", "", backendEndpoints{}, fmt.Errorf("%s must be unset", key)
-		}
 	}
 	return serverName, billingEnvironment, endpoints, nil
 }

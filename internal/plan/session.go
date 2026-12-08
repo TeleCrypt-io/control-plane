@@ -33,35 +33,35 @@ func NewSession(key string) *Session {
 	return &Session{key: []byte(key)}
 }
 
-func (s *Session) Set(w http.ResponseWriter, refreshToken string) {
+func (s *Session) Set(w http.ResponseWriter, refreshToken, mxid string) {
 	exp := time.Now().Add(7 * 24 * time.Hour)
-	payload := fmt.Sprintf("v2|%s|%d", refreshToken, exp.Unix())
+	payload := fmt.Sprintf("v3|%s|%s|%d", refreshToken, mxid, exp.Unix())
 	value := base64.RawURLEncoding.EncodeToString([]byte(payload + "|" + s.sign(payload)))
 	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: value, Path: "/plan", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: int((7 * 24 * time.Hour).Seconds())})
 	clearRootSession(w)
 }
 
-func (s *Session) Token(r *http.Request) (string, error) {
+func (s *Session) Get(r *http.Request) (string, string, error) {
 	c, err := r.Cookie(sessionCookieName)
 	if err != nil {
-		return "", errUnauthorized
+		return "", "", errUnauthorized
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(c.Value)
 	if err != nil {
-		return "", errUnauthorized
+		return "", "", errUnauthorized
 	}
 	parts := strings.Split(string(raw), "|")
-	if len(parts) != 4 || parts[0] != "v2" || !hmac.Equal([]byte(parts[3]), []byte(s.sign(strings.Join(parts[:3], "|")))) {
-		return "", errUnauthorized
+	if len(parts) != 5 || parts[0] != "v3" || !hmac.Equal([]byte(parts[4]), []byte(s.sign(strings.Join(parts[:4], "|")))) {
+		return "", "", errUnauthorized
 	}
 	if !validOIDCField(parts[1], maxOIDCFieldBytes) {
-		return "", errUnauthorized
+		return "", "", errUnauthorized
 	}
-	exp, err := strconv.ParseInt(parts[2], 10, 64)
+	exp, err := strconv.ParseInt(parts[3], 10, 64)
 	if err != nil || time.Now().Unix() >= exp {
-		return "", errUnauthorized
+		return "", "", errUnauthorized
 	}
-	return parts[1], nil
+	return parts[1], parts[2], nil
 }
 
 func validSessionMXID(mxid, expectedServerName string) bool {

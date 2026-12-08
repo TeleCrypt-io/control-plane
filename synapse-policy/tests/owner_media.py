@@ -13,22 +13,6 @@ from tc_controller import MAX_MEDIA_BYTES, OWNER_MEDIA_PATH, OwnerMediaResource
 OWNER = "@owner:test"
 OTHER = "@other:test"
 
-async def test_10_redaction_recovery_is_bounded(f):
-    room = await f.room()
-    old_media = await f.upload()
-    target = await f.send(room)
-    with patch.object(f.callbacks.third_party_event_rules, "_on_new_event_callbacks", []):
-        redaction = await f.redact(room, target, old_media)
-        await f.idle_deletions()
-    def age(txn):
-        txn.execute("UPDATE events SET received_ts = ? WHERE event_id = ?",
-            (f.clock.time_msec() - 31 * 86400000, redaction.event_id))
-    await f.api.run_db_interaction("age_redaction", age)
-    await f.module.sweep_redactions()
-    assert await f.store.get_local_media(old_media) is not None
-    await f.module._delete_media(old_media)
-
-
 async def test_16_owner_delete_uses_native_auth_and_ownership(f):
     # Exercise the actual module registration alongside stock Synapse's leaf client router.
     resource = create_resource_tree({"/_matrix/client": ClientRestResource(f.hs),
@@ -61,3 +45,39 @@ async def test_16_owner_delete_uses_native_auth_and_ownership(f):
         assert not pathlib.Path(f.repo.filepaths.local_media_filepath(media_id)).exists()
     finally:
         await listener.stopListening()
+
+async def test_17_synchronous_delete_failure_and_retry(f):
+    import os
+    media_id = await f.upload()
+    original = pathlib.Path(f.repo.filepaths.local_media_filepath(media_id))
+    thumbnail = f.thumbnail(media_id)
+    real_remove = os.remove
+    def fail_original(path, *args, **kwargs):
+        if pathlib.Path(path) == original:
+            raise PermissionError("Injected original removal failure")
+        return real_remove(path, *args, **kwargs)
+    with patch("synapse.media.media_repository.os.remove", side_effect=fail_original):
+        try:
+            await f.module._delete_media(media_id)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("Physical deletion failure was acknowledged")
+    assert original.exists() and await f.store.get_local_media(media_id) is not None
+    real_unlink = os.unlink
+    thumbnail = f.thumbnail(media_id)
+    def fail_thumbnail(path, *args, **kwargs):
+        if os.fsdecode(path) == "thumbnail":
+            raise PermissionError("Injected thumbnail unlink failure")
+        return real_unlink(path, *args, **kwargs)
+    with patch("shutil.os.unlink", side_effect=fail_thumbnail):
+        try:
+            await f.module._delete_media(media_id)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("Thumbnail failure was acknowledged")
+    assert original.exists() and await f.store.get_local_media(media_id) is not None
+    await f.module._delete_media(media_id)
+    assert not original.exists() and not thumbnail.exists()
+    assert await f.store.get_local_media(media_id) is None

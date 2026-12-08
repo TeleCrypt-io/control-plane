@@ -1,8 +1,7 @@
 """TeleCrypt capability policy for pinned, unmodified upstream Synapse.
 
 Cashier owns entitlements and accounting; Synapse owns events and media metadata.
-Deletion recovery walks
-Synapse's persisted redactions; no separate journal or cursor is written.
+Client deletion is synchronous and owner authenticated.
 """
 
 from __future__ import annotations
@@ -18,7 +17,6 @@ from typing import Any
 from synapse.api.errors import Codes, SynapseError
 from synapse.module_api import ModuleApi, NOT_SPAM
 from synapse.module_api.callbacks.ratelimit_callbacks import RatelimitOverride
-from synapse.storage.databases.main.events_worker import EventRedactBehaviour
 from synapse.http.server import DirectServeJsonResource
 
 logger = logging.getLogger(__name__)
@@ -29,14 +27,12 @@ MAX_MEDIA_BYTES = 128 * 1024**2
 VAULT_TYPE = "org.matrix.msc3088.purpose"
 VAULT_STATE_KEY = "org.matrix.msc3089.data_tree"
 VAULT_ENABLED = "org.matrix.msc3088.enabled"
-MEDIA_ID_KEY = "io.telecrypt.media_id"
 # Stock Synapse generates ordinary local IDs with random_string(24), ASCII letters.
 # URL-preview IDs are date-prefixed and must never reach the ordinary media deleter.
 LOCAL_MEDIA_ID = re.compile(r"[A-Za-z]{24}\Z")
 # The stock client JsonResource is a leaf. HAProxy maps the public client URL
 # to this module resource outside that leaf.
 OWNER_MEDIA_PATH = "/_telecrypt/media"
-NIGHTLY_INTERVAL_MS = 24 * 60 * 60 * 1000
 
 _DENIAL_MESSAGE = (
     "TeleCrypt requires encrypted conversations. "
@@ -77,16 +73,17 @@ class TcController:
     """Apply local entitlement state through stock Synapse callbacks."""
 
     def __init__(self, config: dict[str, Any], api: ModuleApi) -> None:
-        lookback_days = config.get("redaction_lookback_days", 30)
-        if type(lookback_days) is not int or lookback_days <= 0:
-            raise ValueError("redaction_lookback_days must be a positive integer")
-        self._redaction_lookback_ms = lookback_days * 24 * 60 * 60 * 1000
+        self._message_rates = config["message_rates"]
+        for tier in ("free", "paid"):
+            rate = self._message_rates[tier]
+            if (type(rate["per_second"]) not in (int, float) or rate["per_second"] <= 0
+                    or type(rate["burst_count"]) is not int or rate["burst_count"] <= 0):
+                raise ValueError("message_rates must specify positive per_second and burst_count for free and paid")
         self._api = api
         # These pinned internals are necessary: stock ModuleApi has no committed-media
         # lookup/deletion API. The wheel is tested against the exact upstream image.
         self._store = api._hs.get_datastores().main
         self._clock = api._hs.get_clock()
-        self._deleting: set[str] = set()
         api.register_web_resource(OWNER_MEDIA_PATH, OwnerMediaResource(self))
         api.register_media_repository_callbacks(
             is_user_allowed_to_upload_media_of_size=self.is_user_allowed_to_upload_media_of_size,
@@ -100,10 +97,7 @@ class TcController:
         )
         api.register_third_party_rules_callbacks(
             check_event_allowed=self.check_event_allowed,
-            on_new_event=self.on_new_event,
         )
-        api.looping_background_call(self.sweep_redactions, NIGHTLY_INTERVAL_MS)
-        api.delayed_background_call(5000, self.sweep_redactions, desc="tc_deletion_recovery")
 
     async def _get_user_type(self, user_id: str) -> str | None:
         try:
@@ -121,9 +115,8 @@ class TcController:
     async def get_ratelimit_override_for_user(self, user_id: str, limiter_name: str) -> RatelimitOverride | None:
         if "message" not in limiter_name.lower():
             return None
-        if await self._get_user_type(user_id) in PAID_USER_TYPES:
-            return RatelimitOverride(per_second=1.0, burst_count=20)
-        return RatelimitOverride(per_second=0.5, burst_count=10)
+        tier = "paid" if await self._get_user_type(user_id) in PAID_USER_TYPES else "free"
+        return RatelimitOverride(**self._message_rates[tier])
 
     async def user_may_create_room(self, user_id: str, room_config: dict[str, Any]) -> Any:
         initial_state = room_config.get("initial_state", [])
@@ -148,65 +141,6 @@ class TcController:
         if _event_type(event) in ("m.room.message", "m.sticker") and not event.is_state():
             return Codes.FORBIDDEN, {"error": _DENIAL_MESSAGE}
         return NOT_SPAM
-
-    async def _verified_redaction(self, event: Any) -> str | None:
-        if (
-            event is None or event.type != "m.room.redaction"
-            or event.internal_metadata.is_soft_failed() or not self._api.is_mine(event.sender)
-        ):
-            return None
-        media_id = event.content.get(MEDIA_ID_KEY)
-        if not _local_media_id(media_id):
-            return None
-        # v11+ puts redacts inside content; earlier room versions use the top level.
-        target_id = event.content.get("redacts") if event.room_version.updated_redaction_rules else event.get("redacts")
-        if not isinstance(target_id, str):
-            return None
-        target = await self._store.get_event(target_id, allow_none=True)
-        if target is None or target.room_id != event.room_id or target.sender != event.sender:
-            return None
-        return media_id
-
-    async def on_new_event(self, event: Any, state_events: Any) -> None:
-        if event.type == "m.room.redaction" and MEDIA_ID_KEY in event.content:
-            self._api._hs.run_as_background_process("tc_redaction_delete", self._delete_redaction, event)
-
-    async def sweep_redactions(self) -> None:
-        # Portable SQL: Synapse's JSON is TEXT on both SQLite and PostgreSQL.
-        # Read persisted candidate redactions without a durable cursor or second
-        # intent store. Ownership still comes from Synapse's media metadata.
-        def candidates(txn: Any) -> list[str]:
-            txn.execute(
-                "SELECT e.event_id FROM events AS e "
-                "JOIN event_json AS j ON j.event_id = e.event_id "
-                "WHERE e.type = ? AND j.json LIKE ? AND NOT e.outlier "
-                "AND e.received_ts >= ?",
-                ("m.room.redaction", '%"' + MEDIA_ID_KEY + '"%',
-                 self._clock.time_msec() - self._redaction_lookback_ms),
-            )
-            return [row[0] for row in txn]
-
-        for event_id in await self._api.run_db_interaction("tc_redaction_sweep", candidates):
-            event = await self._store.get_event(
-                event_id, allow_none=True, redact_behaviour=EventRedactBehaviour.as_is,
-            )
-            await self._delete_redaction(event)
-
-    async def _delete_redaction(self, event: Any) -> None:
-        media_id = await self._verified_redaction(event)
-        if media_id is None or media_id in self._deleting:
-            return
-        self._deleting.add(media_id)
-        try:
-            media = await self._store.get_local_media(media_id)
-            if media is None or media.url_cache or media.user_id != event.sender or media.media_length is None:
-                return
-            await self._delete_media(media_id)
-        except Exception:
-            # Never log filenames, room names, senders, HTTP bodies or exception text.
-            logger.error("tc_controller: redaction deletion failed: media_id=%s", media_id)
-        finally:
-            self._deleting.discard(media_id)
 
     async def _delete_media(self, media_id: str) -> None:
         repo = self._api._hs.get_media_repository()
