@@ -22,7 +22,7 @@ import (
 	"github.com/TeleCrypt-io/controlplane/internal/jsonbody"
 )
 
-// ErrUserNotFound is returned by LockUser when MAS reports the ULID doesn't exist (404).
+// ErrUserNotFound reports a MAS account that does not exist (404).
 var ErrUserNotFound = errors.New("masadmin: user not found")
 
 func appendResponseBodyCloseError(result *error, body io.ReadCloser) {
@@ -31,7 +31,7 @@ func appendResponseBodyCloseError(result *error, body io.ReadCloser) {
 	}
 }
 
-// listPageSize is the page[first] value used for both ListUsers and ListUserEmails. MAS's own
+// listPageSize is the page[first] value used by ListUsers. MAS's own
 // default (10, per admin/params.rs) is fine correctness-wise but wasteful for a sweep that always
 // wants the full list — a larger page keeps the round-trip count low without guessing at prod
 // scale.
@@ -39,7 +39,6 @@ const listPageSize = 100
 
 const (
 	maxMASIdentifierBytes = 255
-	maxMASEmailBytes      = 320
 	maxMASTokenBytes      = 8 << 10
 	maxMASTokenLifetime   = 24 * time.Hour
 )
@@ -80,14 +79,6 @@ type User struct {
 	CreatedAt     time.Time
 	LockedAt      *time.Time
 	DeactivatedAt *time.Time
-}
-
-// UserEmail is one email attached to a MAS account, as returned by GET /api/admin/v1/user-emails.
-type UserEmail struct {
-	ID        string // ULID
-	UserID    string // the owning user's ULID
-	Email     string
-	CreatedAt time.Time
 }
 
 // token returns a valid bearer token, fetching a fresh one via client_credentials if the cached
@@ -147,7 +138,7 @@ func (c *Client) token(ctx context.Context) (token string, resultErr error) {
 	return c.cachedToken, nil
 }
 
-// resource is one JSON:API-ish resource envelope, shared by users and user-emails responses.
+// resource is one MAS JSON:API resource envelope.
 type resource[T any] struct {
 	ID         string `json:"id"`
 	Attributes T      `json:"attributes"`
@@ -165,12 +156,6 @@ type userAttrs struct {
 	CreatedAt     time.Time  `json:"created_at"`
 	LockedAt      *time.Time `json:"locked_at"`
 	DeactivatedAt *time.Time `json:"deactivated_at"`
-}
-
-type emailAttrs struct {
-	CreatedAt time.Time `json:"created_at"`
-	UserID    string    `json:"user_id"`
-	Email     string    `json:"email"`
 }
 
 // ListUsers returns every MAS user account, paging through the full result set via page[after]
@@ -208,48 +193,6 @@ func (c *Client) ListUsers(ctx context.Context) ([]User, error) {
 		}
 		if _, seen := seenCursors[next]; seen {
 			return nil, fmt.Errorf("masadmin: list users returned a cursor cycle")
-		}
-		seenCursors[next] = struct{}{}
-		after = next
-	}
-	return out, nil
-}
-
-// ListUserEmails returns every email attached to any MAS account, paging through the full result
-// set via page[after] cursors. Unfiltered — the caller builds a user_id set locally rather than
-// this client issuing one filtered (filter[user]=...) query per candidate user.
-func (c *Client) ListUserEmails(ctx context.Context) ([]UserEmail, error) {
-	var out []UserEmail
-	after := ""
-	seenCursors := map[string]struct{}{}
-	for {
-		var page paginatedResponse[emailAttrs]
-		if err := c.get(ctx, "/api/admin/v1/user-emails?"+listQuery(after), &page); err != nil {
-			return nil, fmt.Errorf("masadmin: list user emails: %w", err)
-		}
-		for _, r := range page.Data {
-			if !validMASULID(r.ID) || !validMASULID(r.Attributes.UserID) || !validMASField(r.Attributes.Email, maxMASEmailBytes) || r.Attributes.CreatedAt.IsZero() {
-				return nil, fmt.Errorf("masadmin: list user emails returned an invalid email identity")
-			}
-			out = append(out, UserEmail{
-				ID:        r.ID,
-				UserID:    r.Attributes.UserID,
-				Email:     r.Attributes.Email,
-				CreatedAt: r.Attributes.CreatedAt,
-			})
-		}
-		if page.Links.Next == "" {
-			break
-		}
-		if len(page.Data) == 0 {
-			return nil, fmt.Errorf("masadmin: list user emails returned a next page without data")
-		}
-		next := page.Data[len(page.Data)-1].ID
-		if next == "" || next == after {
-			return nil, fmt.Errorf("masadmin: list user emails returned a non-progressing cursor")
-		}
-		if _, seen := seenCursors[next]; seen {
-			return nil, fmt.Errorf("masadmin: list user emails returned a cursor cycle")
 		}
 		seenCursors[next] = struct{}{}
 		after = next

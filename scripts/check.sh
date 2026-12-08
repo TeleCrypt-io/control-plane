@@ -45,7 +45,7 @@ subprocess.run([sys.executable, '/work/test_tc_controller.py'], check=True)
 PY
 
 
-# Exercise the same event-store query with production's PostgreSQL engine.
+# Exercise the installed policy module with production's PostgreSQL engine.
 # Disposable test server credentials match the workflow's PostgreSQL service.
 timeout --signal=TERM --kill-after=5s 120s docker run --rm --network host --user 0:0 \
   --env PIP_ROOT_USER_ACTION=ignore --env TC_TEST_POSTGRES=1 \

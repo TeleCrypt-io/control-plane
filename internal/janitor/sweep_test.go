@@ -10,14 +10,12 @@ import (
 )
 
 type fakeMAS struct {
-	users  []masadmin.User
-	emails []masadmin.UserEmail
-	calls  int
-	fail   bool
+	users []masadmin.User
+	calls int
+	fail  bool
 }
 
-func (m *fakeMAS) ListUsers(context.Context) ([]masadmin.User, error)           { return m.users, nil }
-func (m *fakeMAS) ListUserEmails(context.Context) ([]masadmin.UserEmail, error) { return m.emails, nil }
+func (m *fakeMAS) ListUsers(context.Context) ([]masadmin.User, error) { return m.users, nil }
 func (m *fakeMAS) DeactivateUser(_ context.Context, id string) error {
 	m.calls++
 	if m.fail {

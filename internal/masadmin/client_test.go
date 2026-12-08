@@ -224,10 +224,8 @@ type fakeUser struct {
 }
 
 // fakeMASAdmin reproduces just enough of MAS 1.23.0's admin API — POST /oauth2/token
-// (client_credentials, Basic-auth-only), GET /api/admin/v1/users and /user-emails (cursor
-// pagination via page[first]/page[after]), and POST /api/admin/v1/users/{id}/lock — to
-// exercise Client's HTTP mechanics end-to-end. See client.go's package doc for the MAS source
-// files this is modeled on.
+// (client_credentials, Basic-auth-only) and paginated account listing — to
+// exercise Client's HTTP mechanics end-to-end.
 type fakeMASAdmin struct {
 	clientID       string
 	clientSecret   string
@@ -236,9 +234,7 @@ type fakeMASAdmin struct {
 	mu           sync.Mutex
 	tokenFetches int
 	users        []*fakeUser
-	emails       map[string]string // user id -> email
 	cycleUsers   bool
-	cycleEmails  bool
 }
 
 func newFakeMASAdmin(clientID, clientSecret string) *fakeMASAdmin {
@@ -246,7 +242,6 @@ func newFakeMASAdmin(clientID, clientSecret string) *fakeMASAdmin {
 		clientID:       clientID,
 		clientSecret:   clientSecret,
 		tokenExpiresIn: 300,
-		emails:         map[string]string{},
 	}
 }
 
@@ -262,19 +257,12 @@ func (f *fakeMASAdmin) addUser(id, username string, createdAt time.Time, locked 
 	return u
 }
 
-func (f *fakeMASAdmin) addEmail(userID, email string) {
-	f.mu.Lock()
-	f.emails[canonicalTestULID(userID)] = email
-	f.mu.Unlock()
-}
-
 func (f *fakeMASAdmin) server() *httptest.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /oauth2/token", f.handleToken)
 	mux.HandleFunc("GET /api/admin/v1/users", f.handleListUsers)
 	mux.HandleFunc("GET /api/admin/v1/users/{id}", f.handleGetUser)
 	mux.HandleFunc("GET /api/admin/v1/users/by-username/{username}", f.handleGetUser)
-	mux.HandleFunc("GET /api/admin/v1/user-emails", f.handleListEmails)
 	mux.HandleFunc("POST /api/admin/v1/users/{id}/lock", f.handleLock)
 	mux.HandleFunc("POST /api/admin/v1/users/{id}/unlock", f.handleLock)
 	return httptest.NewServer(mux)
@@ -353,12 +341,6 @@ type fakeUserAttrs struct {
 	CreatedAt     time.Time  `json:"created_at"`
 	LockedAt      *time.Time `json:"locked_at"`
 	DeactivatedAt *time.Time `json:"deactivated_at"`
-}
-
-type fakeEmailAttrs struct {
-	CreatedAt time.Time `json:"created_at"`
-	UserID    string    `json:"user_id"`
-	Email     string    `json:"email"`
 }
 
 type fakeResource[T any] struct {
@@ -442,57 +424,6 @@ func (f *fakeMASAdmin) handleListUsers(w http.ResponseWriter, r *http.Request) {
 				Username:  u.username,
 				CreatedAt: u.createdAt,
 				LockedAt:  u.lockedAt,
-			},
-		})
-	}
-	writePage(w, data, hasNext)
-}
-
-func (f *fakeMASAdmin) handleListEmails(w http.ResponseWriter, r *http.Request) {
-	if !f.requireBearer(w, r) {
-		return
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	type entry struct {
-		id, userID, email string
-	}
-	var entries []entry
-	i := 0
-	filterUser := r.URL.Query().Get("filter[user]")
-	for userID, email := range f.emails {
-		if filterUser != "" && filterUser != userID {
-			continue
-		}
-		entries = append(entries, entry{id: testULID(fmt.Sprintf("email-%04d", i)), userID: userID, email: email})
-		i++
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].id < entries[j].id })
-	ids := make([]string, len(entries))
-	for i, e := range entries {
-		ids[i] = e.id
-	}
-	if f.cycleEmails && len(entries) > 0 {
-		e := entries[0]
-		writePage(w, []fakeResource[fakeEmailAttrs]{{
-			Type: "user-email", ID: e.id,
-			Attributes: fakeEmailAttrs{CreatedAt: time.Now().UTC(), UserID: e.userID, Email: e.email},
-		}}, true)
-		return
-	}
-
-	start, end, hasNext := paginate[fakeEmailAttrs](r, ids, 10)
-
-	data := make([]fakeResource[fakeEmailAttrs], 0, end-start)
-	for _, e := range entries[start:end] {
-		data = append(data, fakeResource[fakeEmailAttrs]{
-			Type: "user-email",
-			ID:   e.id,
-			Attributes: fakeEmailAttrs{
-				CreatedAt: time.Now().UTC(),
-				UserID:    e.userID,
-				Email:     e.email,
 			},
 		})
 	}
@@ -624,41 +555,6 @@ func TestListUsers_RejectsCursorCycle(t *testing.T) {
 	c := NewClient(srv.URL, "janitor-client", "s3cr3t")
 	if _, err := c.ListUsers(context.Background()); err == nil || !strings.Contains(err.Error(), "cursor") {
 		t.Fatalf("ListUsers error = %v, want cursor-cycle rejection", err)
-	}
-}
-
-func TestListUserEmails(t *testing.T) {
-	fake := newFakeMASAdmin("janitor-client", "s3cr3t")
-	srv := fake.server()
-	defer srv.Close()
-
-	fake.addUser("user-1", "alice", time.Now(), false)
-	fake.addUser("user-2", "bob-agent", time.Now(), false)
-	fake.addEmail("user-1", "alice@example.com")
-
-	c := NewClient(srv.URL, "janitor-client", "s3cr3t")
-	got, err := c.ListUserEmails(context.Background())
-	if err != nil {
-		t.Fatalf("ListUserEmails: %v", err)
-	}
-	if len(got) != 1 {
-		t.Fatalf("got %d emails, want 1", len(got))
-	}
-	if got[0].UserID != testULID("user-1") || got[0].Email != "alice@example.com" {
-		t.Errorf("got %+v, want user_id=%s email=alice@example.com", got[0], testULID("user-1"))
-	}
-}
-
-func TestListUserEmails_RejectsCursorCycle(t *testing.T) {
-	fake := newFakeMASAdmin("janitor-client", "s3cr3t")
-	fake.cycleEmails = true
-	fake.addEmail("user-1", "alice@example.com")
-	srv := fake.server()
-	defer srv.Close()
-
-	c := NewClient(srv.URL, "janitor-client", "s3cr3t")
-	if _, err := c.ListUserEmails(context.Background()); err == nil || !strings.Contains(err.Error(), "cursor") {
-		t.Fatalf("ListUserEmails error = %v, want cursor-cycle rejection", err)
 	}
 }
 
