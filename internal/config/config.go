@@ -10,56 +10,6 @@ import (
 	"strings"
 )
 
-// Config contains the public endpoints shared by the control-plane services.
-type Config struct {
-	BackendPublicURL string
-	MASPublicURL     string
-	PlanPublicURL    string
-	ServerName       string
-}
-
-func Load() (*Config, error) {
-	if err := rejectServiceTokens("Registration", "CASHIER_PLAN_TOKEN", "CASHIER_JANITOR_TOKEN", "CASHIER_SYNAPSE_TOKEN"); err != nil {
-		return nil, err
-	}
-	serverName, endpoints, err := loadServerIdentity()
-	if err != nil {
-		return nil, err
-	}
-	return &Config{
-		BackendPublicURL: endpoints.origin,
-		MASPublicURL:     endpoints.mas,
-		PlanPublicURL:    endpoints.plan,
-		ServerName:       serverName,
-	}, nil
-}
-
-// ValidateRegistration rejects a configuration that would weaken Registration's public OAuth boundary or
-// make the in-process backstop unavailable. Registration has no internal MAS credential, so its MAS,
-// homeserver, and Plan URLs must all be browser-visible HTTPS endpoints.
-func (c *Config) ValidateRegistration() error {
-	endpoints, err := deriveBackendEndpoints(c.ServerName)
-	if err != nil {
-		return err
-	}
-	if c.BackendPublicURL != endpoints.origin || c.MASPublicURL != endpoints.mas || c.PlanPublicURL != endpoints.plan {
-		return fmt.Errorf("public endpoints must be derived from SERVER_NAME")
-	}
-	for _, endpoint := range []struct {
-		name string
-		url  string
-	}{
-		{"derived backend URL", c.BackendPublicURL},
-		{"derived MAS URL", c.MASPublicURL},
-		{"derived Plan overview URL", c.PlanPublicURL},
-	} {
-		if err := validatePublicHTTPSURL(endpoint.url, endpoint.name); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // JanitorConfig contains only the external-service credentials Janitor uses. Cashier owns all
 // billing and lifecycle database state.
 type JanitorConfig struct {
@@ -329,10 +279,7 @@ func loadServerIdentity() (string, backendEndpoints, error) {
 	return serverName, endpoints, nil
 }
 
-// loadBillingIdentity is used only by Plan and Janitor. Registration is topology-only and may
-// derive a public endpoint before a billing profile exists, but these two services hold
-// billing-sensitive behavior and therefore require an explicit server name and billing mode. The
-// nonsecret billing value is never inferred from credentials or hostname.
+// loadBillingIdentity requires an explicit server name and billing mode for Plan and Janitor.
 func loadBillingIdentity() (string, string, backendEndpoints, error) {
 	serverName, endpoints, err := loadServerIdentity()
 	if err != nil {

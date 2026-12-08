@@ -1,6 +1,6 @@
 # TeleCrypt.io Controlplane
 
-Public source for the Registration, Janitor and Plan services, plus the versioned Synapse policy
+Public source for the Janitor and Plan services, plus the versioned Synapse policy
 wheel. The public interfaces and package metadata are defined by the source and release assets.
 
 The repository contains no payment credentials, billing migrations or populated runtime
@@ -43,8 +43,8 @@ Set `JANITOR_PROTECTED_MXIDS` to exact local managed identities. Janitor always 
 `cashier-admin` independently of that configuration. It checks exclusions before every
 queued account cleanup, including retries scheduled before an upgrade.
 
-Registration logs only its finite failure code and safe upstream operation/status. Token-response
-bodies and decoder body diagnostics never enter its service log.
+Headless registration belongs to the TeleCrypt CLI, which calls MAS public forms and OAuth directly.
+No account factory or Registration server is deployed.
 
 Cashier owns the lifecycle timestamps and exposes only due actions and narrow command functions
 to Janitor. The approved lifecycle rule is suspension after 48 hours for never-paid new accounts,
@@ -95,7 +95,7 @@ the public client path above to it. Admin paths remain private.
 ## Private service endpoints
 
 Janitor requires `MAS_ADMIN_URL`. Plan requires `MAS_INTERNAL_URL` for ordinary OIDC calls.
-Both point at the Matrix host's private ingress. Plan and Registration have no administrative
+Both point at the Matrix host's private ingress. Plan has no administrative
 credentials. The module needs only `redaction_lookback_days` under `modules[].config`;
 set `modules[].module` to `tc_controller.TcController` and `max_upload_size: 128M`.
 Salt verifies and extracts the published wheel and mounts it read-only into pinned stock

@@ -406,49 +406,6 @@ func TestLoadJanitorUsesProductionBillingProfileWithoutDatabase(t *testing.T) {
 	}
 }
 
-func TestLoadAndValidateRegistrationDerivesPublicURLs(t *testing.T) {
-	t.Setenv("SERVER_NAME", "production.example.invalid")
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if got, want := cfg.BackendPublicURL, "https://backend.production.example.invalid"; got != want {
-		t.Fatalf("BackendPublicURL = %q, want %q", got, want)
-	}
-	if got, want := cfg.MASPublicURL, "https://backend.production.example.invalid"; got != want {
-		t.Fatalf("MASPublicURL = %q, want %q", got, want)
-	}
-	if got, want := cfg.PlanPublicURL, "https://backend.production.example.invalid/plan/overview"; got != want {
-		t.Fatalf("PlanPublicURL = %q, want %q", got, want)
-	}
-	if err := cfg.ValidateRegistration(); err != nil {
-		t.Fatalf("ValidateRegistration rejected a valid configuration: %v", err)
-	}
-	cfg.MASPublicURL = "http://127.0.0.1:8082"
-	if err := cfg.ValidateRegistration(); err == nil {
-		t.Fatal("ValidateRegistration accepted an internal MAS endpoint")
-	}
-}
-
-func TestRegistrationLoadRejectsInvalidHostname(t *testing.T) {
-	t.Setenv("SERVER_NAME", "bad host")
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SERVER_NAME") {
-		t.Fatalf("Load accepted an invalid hostname: %v", err)
-	}
-}
-
-func TestRegistrationRejectsCashierServiceCredentials(t *testing.T) {
-	for _, name := range []string{"CASHIER_PLAN_TOKEN", "CASHIER_JANITOR_TOKEN", "CASHIER_SYNAPSE_TOKEN"} {
-		t.Run(name, func(t *testing.T) {
-			t.Setenv("SERVER_NAME", "example.invalid")
-			t.Setenv(name, testPlanToken)
-			if _, err := Load(); err == nil || !strings.Contains(err.Error(), name) {
-				t.Fatalf("Registration accepted Cashier service credential %s", name)
-			}
-		})
-	}
-}
-
 func TestLoadPlanRejectsMASAdminEnvironment(t *testing.T) {
 	for _, name := range []string{"MAS_ADMIN_CLIENT_ID", "MAS_ADMIN_CLIENT_SECRET"} {
 		t.Run(name, func(t *testing.T) {

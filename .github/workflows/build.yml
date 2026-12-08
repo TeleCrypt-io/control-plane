@@ -212,7 +212,7 @@ jobs:
             org.opencontainers.image.version=${{ env.RELEASE_TAG }}
             org.opencontainers.image.licenses=BUSL-1.1
             org.opencontainers.image.title=TeleCrypt Controlplane
-            org.opencontainers.image.description=TeleCrypt Registration, Janitor, and Plan services
+            org.opencontainers.image.description=TeleCrypt Janitor and Plan services
             org.opencontainers.image.vendor=TeleCrypt.io
             io.telecrypt.config-contract=1
             org.telecrypt.controlplane.release=${{ env.RELEASE_TAG }}
@@ -231,7 +231,7 @@ jobs:
             "org.opencontainers.image.version=$RELEASE_TAG" \
             "org.opencontainers.image.licenses=BUSL-1.1" \
             "org.opencontainers.image.title=TeleCrypt Controlplane" \
-            "org.opencontainers.image.description=TeleCrypt Registration, Janitor, and Plan services" \
+            "org.opencontainers.image.description=TeleCrypt Janitor and Plan services" \
             "org.opencontainers.image.vendor=TeleCrypt.io" \
             "io.telecrypt.config-contract=1" \
             "org.telecrypt.controlplane.release=$RELEASE_TAG" \
@@ -242,15 +242,12 @@ jobs:
           done
           [[ "$(docker image inspect --format '{{.Config.User}}' "$IMAGE_REF")" == "991:991" ]]
           [[ "$(docker image inspect --format '{{json .Config.Entrypoint}}' "$IMAGE_REF")" == "null" ]]
-          [[ "$(docker image inspect --format '{{json .Config.Cmd}}' "$IMAGE_REF")" == '["/registration"]' ]]
+          [[ "$(docker image inspect --format '{{json .Config.Cmd}}' "$IMAGE_REF")" == '["/plan"]' ]]
           published_digest="$(docker buildx imagetools inspect "$IMAGE_REF" --format '{{.Manifest.Digest}}')"
           [[ "$published_digest" == "$BUILD_DIGEST" ]]
-          registration_name=controlplane-registration-smoke
           plan_name=controlplane-plan-smoke
-          cleanup() { docker rm -f "$registration_name" "$plan_name" >/dev/null 2>&1 || true; }
+          cleanup() { docker rm -f "$plan_name" >/dev/null 2>&1 || true; }
           trap cleanup EXIT
-          docker run --detach --network host --name "$registration_name" \
-            --env SERVER_NAME=example.invalid "$IMAGE_REF" /registration
           docker run --detach --network host --name "$plan_name" \
           --env SERVER_NAME=example.invalid --env BILLING_ENVIRONMENT=test \
           --env MAS_INTERNAL_URL=http://127.0.0.1:8082 \
@@ -269,10 +266,6 @@ jobs:
             done
             return 1
           }
-          if ! wait_for_status http://127.0.0.1:9009/register 405; then
-            docker logs "$registration_name" || true
-            exit 1
-          fi
           if ! wait_for_status http://127.0.0.1:9012/plan/overview 200; then
             docker logs "$plan_name" || true
             exit 1

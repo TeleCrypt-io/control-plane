@@ -3,7 +3,7 @@
 // admin API contract:
 //
 //   - crates/router/src/endpoints.rs — OAuth2TokenEndpoint's path is "/oauth2/token" (same
-//     no-/auth-prefix convention internal/masreg already uses against the MAS internal origin).
+//     no-/auth-prefix convention used by the MAS internal origin).
 //   - crates/handlers/src/oauth2/token.rs (client_credentials_grant) and
 //     crates/axum-utils/src/client_authorization.rs (Credentials::verify) — client_credentials
 //     authentication is checked against the client's *registered* token_endpoint_auth_method:
