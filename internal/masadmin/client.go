@@ -342,7 +342,7 @@ var masUsernamePattern = regexp.MustCompile(`^[0-9a-z=_+\-./]+$`)
 
 // MAS identifies users and user-email resources with canonical 26-character ULIDs. Keeping this
 // check separate from the generic field bound prevents malformed upstream identities from becoming
-// Matrix IDs, lock paths, pagination cursors, or durable digest cursors.
+// Matrix IDs or pagination cursors.
 func validMASULID(value string) bool {
 	if len(value) != 26 || value[0] > '7' {
 		return false
