@@ -91,6 +91,12 @@ class TcController:
         api.register_ratelimit_callbacks(
             get_ratelimit_override_for_user=self.get_ratelimit_override_for_user,
         )
+        # Pinned Synapse's RequestRatelimiter omits the dispatcher when it creates
+        # its native message bucket. Connect that existing bucket to the native
+        # callback dispatcher; Synapse still owns all rate accounting/enforcement.
+        api._hs.get_request_ratelimiter().request_ratelimiter._ratelimit_callbacks = (
+            api._hs.get_module_api_callbacks().ratelimit
+        )
         api.register_spam_checker_callbacks(
             user_may_create_room=self.user_may_create_room,
             check_event_for_spam=self.check_event_for_spam,

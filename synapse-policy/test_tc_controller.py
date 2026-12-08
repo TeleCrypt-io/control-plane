@@ -191,6 +191,20 @@ async def test_02_native_upload_capability_size_and_rates(f):
     assert await rates(OWNER, "registration") is None
 
 
+async def test_02_native_message_bucket_uses_configured_free_and_paid_rates(f):
+    limiter = f.hs.get_request_ratelimiter()
+    for user, burst in ((FREE, 7), (OWNER, 23), (QUOTA, 23)):
+        requester = create_requester(user)
+        for _ in range(burst):
+            await limiter.ratelimit(requester)
+        try:
+            await limiter.ratelimit(requester)
+        except SynapseError as error:
+            assert error.code == 429
+        else:
+            raise AssertionError("Native message bucket ignored module configuration")
+
+
 async def test_03_real_room_creation_vault_conversion_and_e2ee(f):
     for user in (FREE, QUOTA):
         try:

@@ -62,7 +62,9 @@ upload, up to 128 MiB per file, or enable a Storage vault. Vaults use the state 
 `org.matrix.msc3088.enabled: true`. Both room creation and subsequent state events enforce
 this capability. Rooms require encryption; plaintext messages and stickers are rejected.
 Message rate limits for Free and paid/over-quota users come directly from module configuration
-supplied by Salt Pillar.
+supplied by Salt Pillar. The pinned upstream message limiter does not connect its module
+callback dispatcher itself; the module binds that existing native bucket to the native
+dispatcher. Behavioral tests exercise the real message limiter, including tier-specific bursts.
 
 The policy has no outbound HTTP client or Cashier credential. Cashier refreshes usage from
 Synapse's native aggregate statistics during maintenance; Plan reads stored snapshots.
