@@ -88,7 +88,9 @@ An authenticated uploader can also delete unattached local media with
 `DELETE /_matrix/client/unstable/io.telecrypt/media/{media_id}`. Synapse authenticates
 an ordinary Matrix user token; only the exact stored uploader may delete it. The endpoint
 uses the same verified original/thumbnail deletion helper: owner success is 200, another
-user receives 403, missing media 404, and no credential 401. Admin paths remain private.
+user receives 403, missing media 404, and no credential 401. Stock Synapse's leaf client
+router requires registering the module at `/_telecrypt/media`; Matrix HAProxy maps only
+the public client path above to it. Admin paths remain private.
 
 ## Private service endpoints
 

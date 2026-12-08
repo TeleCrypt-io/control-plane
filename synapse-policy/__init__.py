@@ -33,7 +33,9 @@ MEDIA_ID_KEY = "io.telecrypt.media_id"
 # Stock Synapse generates ordinary local IDs with random_string(24), ASCII letters.
 # URL-preview IDs are date-prefixed and must never reach the ordinary media deleter.
 LOCAL_MEDIA_ID = re.compile(r"[A-Za-z]{24}\Z")
-OWNER_MEDIA_PATH = "/_matrix/client/unstable/io.telecrypt/media"
+# The stock client JsonResource is a leaf. HAProxy maps the public client URL
+# to this module resource outside that leaf.
+OWNER_MEDIA_PATH = "/_telecrypt/media"
 NIGHTLY_INTERVAL_MS = 24 * 60 * 60 * 1000
 
 _DENIAL_MESSAGE = (

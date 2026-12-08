@@ -2,6 +2,9 @@
 import pathlib
 from unittest.mock import patch
 from synapse.http.site import SynapseSite
+from synapse.rest import ClientRestResource
+from synapse.util.httpresourcetree import create_resource_tree
+from twisted.web.resource import Resource
 from synapse.config.server import parse_listener_def
 from synapse.module_api import make_deferred_yieldable
 from twisted.web.client import readBody
@@ -27,7 +30,9 @@ async def test_10_redaction_recovery_is_bounded(f):
 
 
 async def test_16_owner_delete_uses_native_auth_and_ownership(f):
-    resource = OwnerMediaResource(f.module)
+    # Exercise the actual module registration alongside stock Synapse's leaf client router.
+    resource = create_resource_tree({"/_matrix/client": ClientRestResource(f.hs),
+                                     **f.hs._module_web_resources}, Resource())
     listener = f.reactor.listenTCP(0, SynapseSite(
         logger_name="tc-owner-http", site_tag="test", resource=resource,
         config=parse_listener_def(0, {"type": "http", "port": 0}),
