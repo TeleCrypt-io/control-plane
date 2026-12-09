@@ -65,9 +65,6 @@ func NewServer(cfg Config, cashier CashierClient) *Server {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", planContentSecurityPolicy)
-	if _, err := r.Cookie("tc_plan_session"); err == nil && strings.HasPrefix(r.URL.Path, "/plan/") {
-		clearRootSession(w)
-	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -410,6 +407,7 @@ func (s *Server) handleLeaveTeam(w http.ResponseWriter, r *http.Request) {
 }
 
 func decodePlanJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(dst); err != nil {
@@ -536,7 +534,6 @@ type pageData struct {
 
 func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	var request CheckoutRequest
 	if err := decodePlanJSON(w, r, &request); err != nil {
 		http.Error(w, "invalid checkout request", http.StatusBadRequest)

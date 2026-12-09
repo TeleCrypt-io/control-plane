@@ -39,14 +39,6 @@ type fakeCashier struct {
 func (c *fakeCashier) LifecycleActions(context.Context) ([]LifecycleAction, error) {
 	return c.actions, nil
 }
-func (c *fakeCashier) FinishRemoval(context.Context, string) (bool, error) {
-	c.calls++
-	if c.fail {
-		return false, errors.New("completion failed")
-	}
-	c.actions = nil
-	return true, nil
-}
 
 type fakeMailer struct {
 	subject, body string
@@ -64,28 +56,21 @@ func (m *fakeMailer) Send(_ context.Context, _ string, subject, body string) err
 	return nil
 }
 
-func TestRemovalRetriesDeactivationAndCompletion(t *testing.T) {
+func TestRemovalRetriesDeactivationWithoutWritingCashier(t *testing.T) {
 	mas := &fakeMAS{users: []masadmin.User{{ID: "01J00000000000000000000001", Username: "expired", CreatedAt: time.Now()}}, fail: true}
 	cashier := &fakeCashier{actions: []LifecycleAction{{MXID: "@expired:test", Action: "finish_removal"}}}
 	sweeper := NewLifecycleSweeper(mas, cashier, &fakeMailer{}, Config{ServerName: "test"})
-	if sweeper.Sweep(context.Background()) == nil || cashier.calls != 0 {
-		t.Fatal("deactivation failure must preserve pending completion")
+	if sweeper.Sweep(context.Background()) == nil {
+		t.Fatal("deactivation failure hidden")
 	}
 	mas.fail = false
-	cashier.fail = true
-	if sweeper.Sweep(context.Background()) == nil || mas.calls != 2 {
-		t.Fatal("completion failure must be retryable")
+	for range 2 {
+		if err := sweeper.Sweep(context.Background()); err != nil {
+			t.Fatal(err)
+		}
 	}
-	cashier.fail = false
-	if err := sweeper.Sweep(context.Background()); err != nil || mas.calls != 2 || len(cashier.actions) != 0 {
-		t.Fatalf("retry failed: %v", err)
-	}
-}
-func TestConfiguredAccountProtected(t *testing.T) {
-	mas := &fakeMAS{users: []masadmin.User{{ID: "01J00000000000000000000001", Username: "cashier-admin", CreatedAt: time.Now()}}}
-	cashier := &fakeCashier{actions: []LifecycleAction{{MXID: "@cashier-admin:test", Action: "finish_removal"}}}
-	if err := NewLifecycleSweeper(mas, cashier, &fakeMailer{}, Config{ServerName: "test", ProtectedMXIDs: []string{"@cashier-admin:test"}}).Sweep(context.Background()); err != nil || mas.calls != 0 || cashier.calls != 0 {
-		t.Fatal("Cashier admin was not protected")
+	if mas.calls != 2 || len(cashier.actions) != 1 {
+		t.Fatal("deactivation retry or read-only Cashier contract broken")
 	}
 }
 func TestDigestCountsAllRecentAccountsAndRetriesDelivery(t *testing.T) {

@@ -1,9 +1,7 @@
 package janitor
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -24,7 +22,6 @@ type LifecycleAction struct {
 
 type cashierAPI interface {
 	LifecycleActions(context.Context) ([]LifecycleAction, error)
-	FinishRemoval(context.Context, string) (bool, error)
 }
 
 type CashierClient struct {
@@ -47,43 +44,16 @@ func NewCashierClient(serviceToken string) *CashierClient {
 	}
 }
 
-type accountRequest struct {
-	MXID string `json:"mxid"`
-}
-
-type actionResult struct {
-	Applied bool `json:"applied"`
-}
-
 func (c *CashierClient) LifecycleActions(ctx context.Context) ([]LifecycleAction, error) {
 	var actions []LifecycleAction
-	err := c.do(ctx, http.MethodGet, "/actions", nil, &actions)
+	err := c.do(ctx, "/actions", &actions)
 	return actions, err
 }
 
-func (c *CashierClient) FinishRemoval(ctx context.Context, mxid string) (bool, error) {
-	var result actionResult
-	err := c.do(ctx, http.MethodPost, "/finish-removal", accountRequest{MXID: mxid}, &result)
-	return result.Applied, err
-}
-
-func (c *CashierClient) do(ctx context.Context, method, path string, input, output any) error {
-	var body *bytes.Reader
-	if input == nil {
-		body = bytes.NewReader(nil)
-	} else {
-		encoded, err := json.Marshal(input)
-		if err != nil {
-			return fmt.Errorf("encode Cashier Janitor request: %w", err)
-		}
-		body = bytes.NewReader(encoded)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+func (c *CashierClient) do(ctx context.Context, path string, output any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
 	if err != nil {
 		return fmt.Errorf("create Cashier Janitor request: %w", err)
-	}
-	if input != nil {
-		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Authorization", "Bearer "+c.serviceToken)
 	resp, err := c.http.Do(req)
@@ -93,13 +63,6 @@ func (c *CashierClient) do(ctx context.Context, method, path string, input, outp
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		responseBody, readErr, closeErr := httpdiag.ReadAndClose(resp.Body)
 		return httpdiag.NewResponseError("Cashier Janitor "+path, resp.StatusCode, responseBody, readErr, closeErr)
-	}
-	if output == nil {
-		readErr, closeErr := httpdiag.DrainAndClose(resp.Body)
-		if readErr != nil || closeErr != nil {
-			return errors.Join(httpdiag.WrapCause("Cashier Janitor response body read", readErr), httpdiag.WrapCause("Cashier Janitor response body close", closeErr))
-		}
-		return nil
 	}
 	decodeErr := jsonbody.Decode(resp.Body, output)
 	closeErr := resp.Body.Close()

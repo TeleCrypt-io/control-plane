@@ -72,11 +72,10 @@ func TestCheckoutHTTPClientUsesPrivateAuthenticatedContract(t *testing.T) {
 	}
 }
 
-func TestBrowserScopesCookiesAndClearsLegacySession(t *testing.T) {
+func TestBrowserScopesCookiesAndClearsSession(t *testing.T) {
 	server := testServer()
 	jar, _ := cookiejar.New(nil)
 	origin, _ := url.Parse("https://backend.stage.telecrypt.io/plan/callback")
-	jar.SetCookies(origin, []*http.Cookie{{Name: "tc_plan_session", Value: "legacy-refresh", Path: "/", Secure: true}})
 	rec := httptest.NewRecorder()
 	server.session.Set(rec, "new-refresh", "@alice:stage.telecrypt.io")
 	setOAuthCookies(rec, "state", "verifier")
@@ -107,5 +106,29 @@ func TestBrowserScopesCookiesAndClearsLegacySession(t *testing.T) {
 	jar.SetCookies(origin, logout.Result().Cookies())
 	if len(jar.Cookies(origin)) != 0 {
 		t.Fatal("browser retained session after logout")
+	}
+}
+
+func TestMutationJSONLimit(t *testing.T) {
+	for _, route := range []string{"/plan/members/add", "/plan/checkout"} {
+		for _, body := range []string{`{"mxid":"` + strings.Repeat("a", 4096) + `"}`, strings.Repeat(" ", 4096) + `{}`} {
+			t.Run(route, func(t *testing.T) {
+				server := testServer()
+				cashier := &fakeCashier{}
+				server.cashier = cashier
+				req := httptest.NewRequest("POST", route, strings.NewReader(body))
+				req.Header.Set("Origin", "https://backend.stage.telecrypt.io")
+				session := httptest.NewRecorder()
+				server.session.Set(session, "refresh", "@alice:stage.telecrypt.io")
+				for _, cookie := range session.Result().Cookies() {
+					req.AddCookie(cookie)
+				}
+				rec := httptest.NewRecorder()
+				server.ServeHTTP(rec, req)
+				if rec.Code != http.StatusBadRequest || cashier.checkoutCalls != 0 {
+					t.Fatalf("status=%d calls=%d", rec.Code, cashier.checkoutCalls)
+				}
+			})
+		}
 	}
 }

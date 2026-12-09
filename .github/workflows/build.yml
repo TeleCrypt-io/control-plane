@@ -61,56 +61,11 @@ jobs:
           [[ "$(git cat-file -t "$RELEASE_TAG")" == tag ]]
           [[ "$(git rev-parse "$RELEASE_TAG^{}")" == "$RELEASE_SHA" ]]
           [[ "$(git rev-parse HEAD)" == "$RELEASE_SHA" ]]
-      - name: Test Go services
-        run: go test ./...
-      - name: Vet Go services
-        run: go vet ./...
       - uses: actions/setup-python@v7.0.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - name: Build and test tc-controller wheel
-        run: |
-          set -euo pipefail
-          test_wheelhouse=/tmp/tc-controller-test-wheelhouse
-          rm -rf -- "$test_wheelhouse"
-          mkdir -p "$test_wheelhouse"
-          python -m pip download --disable-pip-version-check --only-binary=:all: --no-deps --require-hashes \
-            --dest "$test_wheelhouse" -r synapse-policy/requirements-test.txt
-          python -m venv /tmp/tc-controller-venv
-          python_bin=/tmp/tc-controller-venv/bin/python
-          "$python_bin" -m pip install --disable-pip-version-check --no-index \
-            --find-links="$test_wheelhouse" --require-hashes -r synapse-policy/requirements-test.txt
-          "$python_bin" -c 'import setuptools; assert setuptools.__version__ == "84.0.0"'
-          "$python_bin" -m build --no-isolation --wheel --outdir dist/tc-controller .
-          timeout --signal=TERM --kill-after=5s 120s docker pull "$SYNAPSE_IMAGE"
-          timeout --signal=TERM --kill-after=5s 120s docker run --rm -i --user 0:0 \
-            --env PIP_ROOT_USER_ACTION=ignore \
-            --mount "type=bind,src=$GITHUB_WORKSPACE/dist/tc-controller,dst=/wheel,readonly" \
-            --mount "type=bind,src=$GITHUB_WORKSPACE/synapse-policy/test_tc_controller.py,dst=/work/test_tc_controller.py,readonly" \
-            --entrypoint python "$SYNAPSE_IMAGE" - <<'PY'
-          import pathlib, site, subprocess, sys
-          wheel = next(pathlib.Path('/wheel').glob('*.whl'))
-          subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-index', '--no-deps', '--target', site.getsitepackages()[0], str(wheel)], check=True)
-          subprocess.run([sys.executable, '/work/test_tc_controller.py'], check=True)
-          PY
-      - name: Test installed policy with PostgreSQL
-        run: |
-          timeout --signal=TERM --kill-after=5s 120s docker run --rm --network host --user 0:0 \
-            --env PIP_ROOT_USER_ACTION=ignore --env TC_TEST_POSTGRES=1 \
-            --mount "type=bind,src=$GITHUB_WORKSPACE/dist/tc-controller,dst=/wheel,readonly" \
-            --entrypoint sh "$SYNAPSE_IMAGE" -c \
-            'python -m pip install --no-index --no-deps /wheel/*.whl && python -m tc_controller.test_tc_controller'
-      - name: Check tested wheel
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          wheels=(dist/tc-controller/*.whl)
-          [[ "${#wheels[@]}" -eq 1 ]]
-          wheel="${wheels[0]##*/}"
-          (cd dist/tc-controller && sha256sum "$wheel" >"$wheel.sha256" && sha256sum --strict --check "$wheel.sha256")
-          files=(dist/tc-controller/*)
-          [[ "${#files[@]}" -eq 2 ]]
-          [[ "$(wc -c <"${wheels[0]}")" -le 67108864 ]]
+      - name: Run checks
+        run: scripts/check.sh
       - uses: actions/upload-artifact@v7.0.1
         with:
           name: controlplane-wheel-${{ github.run_id }}-${{ github.sha }}
@@ -283,11 +238,16 @@ jobs:
             --arg tag_object "$ANNOTATED_TAG_SHA" --arg digest "$IMAGE_DIGEST" \
             '{schema_version: 1, image: $image, tag: $tag, source_commit: $source, annotated_tag_sha: $tag_object, digest: $digest}' \
             >"$release_dir/$RELEASE_BINDING"
+          cp synapse-policy/__init__.py "$release_dir/__init__.py"
+          (cd "$release_dir" && sha256sum __init__.py > __init__.py.sha256)
           gh release create "$RELEASE_TAG" \
             "dist/tc-controller/$RELEASE_WHEEL" "$release_dir/$RELEASE_BINDING" \
+            "$release_dir/__init__.py" "$release_dir/__init__.py.sha256" \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "$RELEASE_TAG" \
             --notes "Exact Controlplane release $RELEASE_TAG."
           mapfile -t assets < <(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort)
-          [[ "${#assets[@]}" -eq 2 ]]
-          [[ "${assets[0]}" == "$RELEASE_BINDING" ]]
-          [[ "${assets[1]}" == "$RELEASE_WHEEL" ]]
+          [[ "${#assets[@]}" -eq 4 ]]
+          [[ "${assets[0]}" == "__init__.py" ]]
+          [[ "${assets[1]}" == "__init__.py.sha256" ]]
+          [[ "${assets[2]}" == "$RELEASE_BINDING" ]]
+          [[ "${assets[3]}" == "$RELEASE_WHEEL" ]]

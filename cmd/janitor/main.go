@@ -54,7 +54,7 @@ func build(cfg *config.JanitorConfig) *janitor.Sweeper {
 	}
 
 	return janitor.NewLifecycleSweeper(masClient, cashierClient, mailer, janitor.Config{
-		ServerName: cfg.ServerName, OperatorEmail: cfg.OperatorEmail, ProtectedMXIDs: cfg.ProtectedMXIDs,
+		ServerName: cfg.ServerName, OperatorEmail: cfg.OperatorEmail,
 	})
 }
 

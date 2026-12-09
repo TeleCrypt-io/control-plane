@@ -130,7 +130,7 @@ func TestMASSessionLoginRevocationOutageAndLogoutRetry(t *testing.T) {
 	}
 	failRevoke = false
 	rec := call("POST", "/plan/logout", origin)
-	if rec.Code != 303 || len(rec.Result().Cookies()) != 2 || rec.Result().Cookies()[0].MaxAge != -1 || active {
+	if rec.Code != 303 || len(rec.Result().Cookies()) != 1 || rec.Result().Cookies()[0].MaxAge != -1 || active {
 		t.Fatalf("logout: %d %+v", rec.Code, rec.Result().Cookies())
 	}
 	if rec := call("POST", "/plan/members/leave", origin); rec.Code != 401 {

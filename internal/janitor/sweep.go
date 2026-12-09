@@ -15,9 +15,8 @@ import (
 )
 
 type Config struct {
-	ServerName     string
-	OperatorEmail  string
-	ProtectedMXIDs []string
+	ServerName    string
+	OperatorEmail string
 }
 
 type masAdminClient interface {
@@ -81,17 +80,10 @@ func (s *Sweeper) sweepAuthoritativeLifecycle(ctx context.Context, users []masad
 }
 
 func (s *Sweeper) executeLifecycleAction(ctx context.Context, action LifecycleAction, users map[string]masadmin.User) error {
-	if s.protected(action.MXID) {
-		return nil
-	}
 	if action.Action != "finish_removal" {
 		return fmt.Errorf("unknown MAS cleanup action %q", action.Action)
 	}
-	if err := s.finishExternalRemoval(ctx, action.MXID, users); err != nil {
-		return err
-	}
-	_, err := s.cashier.FinishRemoval(ctx, action.MXID)
-	return err
+	return s.finishExternalRemoval(ctx, action.MXID, users)
 }
 
 func (s *Sweeper) finishExternalRemoval(ctx context.Context, mxid string, users map[string]masadmin.User) error {
@@ -146,14 +138,4 @@ func (s *Sweeper) sweepDigest(ctx context.Context, users []masadmin.User) error 
 		return httpdiag.WrapCause("notification delivery failed", err)
 	}
 	return nil
-}
-
-// Managed identities are configured by exact environment MXID, independent of billing state.
-func (s *Sweeper) protected(mxid string) bool {
-	for _, protected := range s.cfg.ProtectedMXIDs {
-		if mxid == protected {
-			return true
-		}
-	}
-	return false
 }

@@ -38,7 +38,6 @@ func (s *Session) Set(w http.ResponseWriter, refreshToken, mxid string) {
 	payload := fmt.Sprintf("v3|%s|%s|%d", refreshToken, mxid, exp.Unix())
 	value := base64.RawURLEncoding.EncodeToString([]byte(payload + "|" + s.sign(payload)))
 	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: value, Path: "/plan", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: int((7 * 24 * time.Hour).Seconds())})
-	clearRootSession(w)
 }
 
 func (s *Session) Get(r *http.Request) (string, string, error) {
@@ -124,9 +123,4 @@ func clearOAuthCookies(w http.ResponseWriter) {
 
 func (s *Session) Clear(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Path: "/plan", MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
-	clearRootSession(w)
-}
-
-func clearRootSession(w http.ResponseWriter) {
-	http.SetCookie(w, &http.Cookie{Name: "tc_plan_session", Path: "/", MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
 }

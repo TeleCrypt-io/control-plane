@@ -342,8 +342,8 @@ func TestLoadJanitorRejectsInvalidProfileValues(t *testing.T) {
 	}
 	setRequiredJanitorEnv(t)
 	t.Setenv("BILLING_ENVIRONMENT", "production")
-	if _, err := LoadJanitor(); err == nil {
-		t.Fatal("LoadJanitor accepted an invalid billing environment")
+	if _, err := LoadJanitor(); err != nil {
+		t.Fatal("Janitor must not depend on billing environment")
 	}
 }
 
@@ -354,24 +354,5 @@ func TestLoadJanitorUsesProductionBillingProfileWithoutDatabase(t *testing.T) {
 	t.Setenv("JANITOR_DB_URL", "")
 	if _, err := LoadJanitor(); err != nil {
 		t.Fatalf("LoadJanitor in production: %v", err)
-	}
-}
-
-func TestJanitorProtectedIdentitiesAreExactLocalMXIDs(t *testing.T) {
-	for _, value := range []string{"@cashier:example.invalid, @_livekit_bot:example.invalid", "@cashier:foreign.invalid", "cashier", "@bad space:example.invalid"} {
-		t.Run(value, func(t *testing.T) {
-			setRequiredJanitorEnv(t)
-			t.Setenv("JANITOR_PROTECTED_MXIDS", value)
-			cfg, err := LoadJanitor()
-			if strings.Contains(value, "foreign") || value == "cashier" || strings.Contains(value, "space") {
-				if err == nil {
-					t.Fatal("accepted invalid protected identity")
-				}
-				return
-			}
-			if err != nil || len(cfg.ProtectedMXIDs) != 2 {
-				t.Fatalf("protected config error=%v", err)
-			}
-		})
 	}
 }

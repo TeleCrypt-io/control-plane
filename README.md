@@ -40,13 +40,14 @@ in-process maintenance loop, suspension, usage polling and bulk media deletion. 
 reports every account created in the last 24 hours, including accounts without email. Janitor has no
 Synapse client, credential, storage sweep or billing relay.
 
-Set `JANITOR_PROTECTED_MXIDS` to exact local managed identities. Salt Pillar supplies the protected accounts for both Cashier and Janitor. Janitor checks exclusions before every
-queued account cleanup, including retries scheduled before an upgrade.
+Cashier filters protected identities before returning due removals. Janitor has
+read-only access to Cashier and no billing-environment configuration. After MAS
+deactivation, Cashier's next sweep deletes media and completes removal.
 
 Headless registration belongs to the TeleCrypt CLI, which calls MAS public forms and OAuth directly.
 No account factory or Registration server is deployed.
 
-Cashier owns the lifecycle timestamps and exposes only due actions and narrow command functions
+Cashier owns the lifecycle timestamps and exposes only read-only due removal actions
 to Janitor. The approved lifecycle rule is suspension after 48 hours for never-paid new accounts,
 14 days of former-plan benefits after any loss of paid access including successful refunds, then
 suspension, with removal eligibility after 90 days continuously suspended for every unpaid
@@ -96,8 +97,8 @@ Synapse with `PYTHONPATH` pointing at that directory. Nothing is built on deploy
 GitHub Actions runs the Go and policy checks on pull requests and pushes to
 `main`. Pushing an annotated numeric `X.Y.Z` tag runs those checks, builds and
 publishes the control-plane image to GHCR, smoke-tests the published image,
-then creates a GitHub release containing the tested policy wheel and an image
-digest binding. The workflow verifies the wheel checksum, tag object, and
+then creates a GitHub release containing the tested policy wheel, its standalone
+`__init__.py` runtime module and SHA-256 digest, and an image digest binding. The workflow verifies the wheel checksum, tag object, and
 source commit and serializes publication for each tag.
 
 The checks can also run locally with `scripts/check.sh`. Install Go 1.27.4,

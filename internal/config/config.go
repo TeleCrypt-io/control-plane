@@ -3,7 +3,6 @@ package config
 
 import (
 	"fmt"
-	"github.com/TeleCrypt-io/controlplane/internal/masadmin"
 	"net/mail"
 	"net/url"
 	"os"
@@ -13,7 +12,6 @@ import (
 // JanitorConfig contains only the external-service credentials Janitor uses. Cashier owns all
 // billing and lifecycle database state.
 type JanitorConfig struct {
-	ProtectedMXIDs       []string
 	MASAdminURL          string
 	MASAdminClientID     string
 	MASAdminClientSecret string
@@ -27,7 +25,7 @@ type JanitorConfig struct {
 }
 
 func LoadJanitor() (*JanitorConfig, error) {
-	serverName, _, _, err := loadBillingIdentity()
+	serverName, _, err := loadServerIdentity()
 	if err != nil {
 		return nil, err
 	}
@@ -69,14 +67,6 @@ func LoadJanitor() (*JanitorConfig, error) {
 	}
 	if err := rejectSurroundingWhitespace(optional); err != nil {
 		return nil, err
-	}
-	for _, mxid := range strings.FieldsFunc(os.Getenv("JANITOR_PROTECTED_MXIDS"), func(r rune) bool { return r == ',' }) {
-		mxid = strings.TrimSpace(mxid)
-		parts := strings.SplitN(strings.TrimPrefix(mxid, "@"), ":", 2)
-		if !strings.HasPrefix(mxid, "@") || len(parts) != 2 || parts[1] != serverName || !masadmin.ValidMXID(parts[0], serverName) {
-			return nil, fmt.Errorf("JANITOR_PROTECTED_MXIDS must contain local MXIDs separated by commas")
-		}
-		c.ProtectedMXIDs = append(c.ProtectedMXIDs, mxid)
 	}
 	mailConfigured := false
 	for _, value := range optional {
@@ -256,7 +246,7 @@ func loadServerIdentity() (string, backendEndpoints, error) {
 	return serverName, endpoints, nil
 }
 
-// loadBillingIdentity requires an explicit server name and billing mode for Plan and Janitor.
+// loadBillingIdentity requires an explicit server name and billing mode for Plan.
 func loadBillingIdentity() (string, string, backendEndpoints, error) {
 	serverName, endpoints, err := loadServerIdentity()
 	if err != nil {
