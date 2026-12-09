@@ -111,7 +111,11 @@ func TestBrowserScopesCookiesAndClearsSession(t *testing.T) {
 
 func TestMutationJSONLimit(t *testing.T) {
 	for _, route := range []string{"/plan/members/add", "/plan/checkout"} {
-		for _, body := range []string{`{"mxid":"` + strings.Repeat("a", 4096) + `"}`, strings.Repeat(" ", 4096) + `{}`} {
+		valid := `{"mxid":"@bob:stage.telecrypt.io"}`
+		if route == "/plan/checkout" {
+			valid = `{"tier":"team","email":"a@example.org","country":"US"}`
+		}
+		for _, body := range []string{strings.Repeat(" ", 4096) + valid, valid + strings.Repeat(" ", 4096)} {
 			t.Run(route, func(t *testing.T) {
 				server := testServer()
 				cashier := &fakeCashier{}
@@ -125,7 +129,7 @@ func TestMutationJSONLimit(t *testing.T) {
 				}
 				rec := httptest.NewRecorder()
 				server.ServeHTTP(rec, req)
-				if rec.Code != http.StatusBadRequest || cashier.checkoutCalls != 0 {
+				if rec.Code != http.StatusBadRequest || cashier.checkoutCalls != 0 || cashier.attachCalls != 0 {
 					t.Fatalf("status=%d calls=%d", rec.Code, cashier.checkoutCalls)
 				}
 			})

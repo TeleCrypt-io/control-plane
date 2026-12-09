@@ -20,6 +20,7 @@ type fakeCashier struct {
 	checkoutLink  string
 	checkoutErr   error
 	checkoutCalls int
+	attachCalls   int
 	principal     Principal
 	removed       string
 	state         PlanState
@@ -35,7 +36,8 @@ func (f *fakeCashier) PlanState(_ context.Context, p Principal) (PlanState, erro
 	return f.state, f.planErr
 }
 func (f *fakeCashier) AttachMember(context.Context, Principal, string) error {
-	return errors.New("unused")
+	f.attachCalls++
+	return nil
 }
 func (f *fakeCashier) RemoveMember(_ context.Context, p Principal, mxid string) error {
 	f.principal, f.removed = p, mxid
