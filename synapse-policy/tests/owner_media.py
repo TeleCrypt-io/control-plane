@@ -90,17 +90,13 @@ async def test_18_media_filesystem_work_uses_threadpool(f):
     media_id = await f.upload()
     f.thumbnail(media_id)
     reactor_thread = threading.get_ident()
-    observed = {name: [] for name in ("stat", "rmtree", "lstat", "remove", "unlink")}
+    observed = {name: [] for name in ("stat", "rmtree", "lstat", "remove", "unlink", "rmdir", "open", "fstat", "scandir", "close")}
     entered, release = threading.Event(), threading.Event()
-    root = pathlib.Path(f.repo.primary_base_path)
-    originals = {name: getattr(os, name) for name in ("stat", "lstat", "remove", "unlink")}
+    originals = {name: getattr(os, name) for name in observed if name != "rmtree"}
     real_rmtree = shutil.rmtree
     def record(name, path):
-        # rmtree's relative unlink uses dir_fd; capture those calls as well.
-        if isinstance(path, (str, bytes, os.PathLike)) and (
-            str(root) in os.fsdecode(path) or os.fsdecode(path) == "thumbnail"
-        ):
-            observed[name].append(threading.get_ident())
+        # Include descriptor-based calls and relative names inside rmtree too.
+        observed[name].append(threading.get_ident())
     def wrap(name):
         def call(path, *args, **kwargs):
             record(name, path)
@@ -117,7 +113,7 @@ async def test_18_media_filesystem_work_uses_threadpool(f):
     async def cleanup(ids):
         cleanup_threads.append(threading.get_ident())
         return await native_cleanup(ids)
-    with patch("os.stat", wrap("stat")), patch("os.lstat", wrap("lstat")), patch("os.remove", wrap("remove")), patch("os.unlink", wrap("unlink")), patch("shutil.rmtree", rmtree), patch.object(f.store, "delete_url_cache_media", cleanup):
+    with patch("os.stat", wrap("stat")), patch("os.lstat", wrap("lstat")), patch("os.remove", wrap("remove")), patch("os.unlink", wrap("unlink")), patch("os.rmdir", wrap("rmdir")), patch("os.open", wrap("open")), patch("os.fstat", wrap("fstat")), patch("os.scandir", wrap("scandir")), patch("os.close", wrap("close")), patch("shutil.rmtree", rmtree), patch.object(f.store, "delete_url_cache_media", cleanup):
         deletion = defer.ensureDeferred(f.module._delete_media(media_id))
         try:
             for _ in range(100):
