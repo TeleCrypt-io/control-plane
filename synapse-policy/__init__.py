@@ -128,27 +128,34 @@ class TcController:
 
     async def _delete_media(self, media_id: str) -> None:
         repo = self._api._hs.get_media_repository()
-        root = Path(repo.primary_base_path)
-        # An offline media tree must not be mistaken for successful deletion.
-        await make_deferred_yieldable(threads.deferToThread((root / "local_content").stat))
-        # Stock deletion ignores thumbnail errors before removing uploader
-        # metadata. Preserve that ownership evidence until thumbnails are gone.
-        try:
-            await make_deferred_yieldable(threads.deferToThread(
-                shutil.rmtree, repo.filepaths.local_media_thumbnail_dir(media_id)))
-        except FileNotFoundError:
-            pass
-        await repo.delete_local_media_ids([media_id])
-        await make_deferred_yieldable(threads.deferToThread((root / "local_content").stat))
-        for path in (
-            repo.filepaths.local_media_filepath(media_id),
-            repo.filepaths.local_media_thumbnail_dir(media_id),
-        ):
+        # Pinned Synapse mixes blocking disk I/O with async metadata cleanup.
+        # Complete and verify every physical operation before removing ownership.
+        def delete_files() -> None:
+            root = Path(repo.primary_base_path) / "local_content"
+            root.stat()  # An offline media tree is not successful deletion.
+            thumbnail_dir = repo.filepaths.local_media_thumbnail_dir(media_id)
+            original = repo.filepaths.local_media_filepath(media_id)
             try:
-                await make_deferred_yieldable(threads.deferToThread(os.lstat, path))
+                shutil.rmtree(thumbnail_dir)
             except FileNotFoundError:
-                continue
-            raise OSError("Media remains on disk")
+                pass
+            try:
+                os.remove(original)
+            except FileNotFoundError:
+                pass
+            root.stat()
+            for path in (original, thumbnail_dir):
+                try:
+                    os.lstat(path)
+                except FileNotFoundError:
+                    continue
+                raise OSError("Media remains on disk")
+
+        await make_deferred_yieldable(threads.deferToThread(delete_files))
+        # Match the pinned repository's asynchronous metadata cleanup, on reactor.
+        await self._store.delete_remote_media(repo.server_name, media_id)
+        await self._store.delete_url_cache((media_id,))
+        await self._store.delete_url_cache_media((media_id,))
         if await self._store.get_local_media(media_id) is not None:
             raise OSError("Media metadata remains")
 

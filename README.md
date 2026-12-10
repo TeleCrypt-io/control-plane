@@ -8,14 +8,13 @@ configuration. See [`LICENSE`](./LICENSE) and [`NOTICE`](./NOTICE).
 
 ## Pricing transition boundaries
 
-Plan uses ordinary MAS OIDC and forwards the user's current MAS access token to Cashier. A signed,
-secure HttpOnly cookie holds the login-established identity and MAS refresh token for at most
-seven days. Every protected request refreshes that token with Plan's ordinary client credentials
-and updates the cookie with the rotated refresh token; same-origin `POST /plan/logout`
-revokes it before clearing the cookie. MAS outages prevent management actions and allow retries.
-The session and transient OAuth cookies use `Path=/plan`. The former root-scoped session cookie
-is deleted on Plan visits and login/logout; upgrading requires one fresh login. OAuth callback
-cleanup is sent before the response body. MAS introspection and revocation use the same code in
+Plan uses ordinary MAS OIDC and forwards the user's current MAS access token to Cashier. A
+secure HttpOnly cookie contains only the opaque MAS refresh token for at most seven days.
+Every protected request refreshes it with Plan's ordinary client credentials, obtains the
+current identity from MAS, and updates the cookie with the rotated refresh token.
+Same-origin `POST /plan/logout` revokes it before clearing the cookie. MAS outages prevent
+management actions and allow retries. Session and transient OAuth cookies use `Path=/plan`.
+OAuth callback cleanup is sent before the response body. MAS introspection and revocation use the same code in
 Stage and Production; configure the ordinary Plan client and private MAS routes in both. Plan
 has no MAS-admin or Synapse-admin credential, and exposes team membership, fixed plan state and
 billing links only. Cashier independently validates the forwarded token with MAS userinfo;
@@ -70,8 +69,8 @@ Synapse's native aggregate statistics during maintenance; Plan reads stored snap
 
 All file deletion, including cancelled uploads, uses the synchronous owner-only endpoint first.
 Only after physical deletion succeeds does the client redact the attachment event. There is no
-redaction hook, event-store scanner, background deletion queue or nightly media sweep. Thumbnails
-are removed before stock Synapse removes uploader metadata, keeping failed deletions retryable.
+redaction hook, event-store scanner, background deletion queue or nightly media sweep. Physical filesystem work completes in the awaited Twisted threadpool before asynchronous
+Synapse metadata cleanup removes uploader ownership, keeping failed deletions retryable.
 The original bytes, thumbnails and metadata must be absent before success is returned.
 An authenticated uploader deletes local media with
 `DELETE /_matrix/client/unstable/io.telecrypt/media/{media_id}`. Synapse authenticates
@@ -87,8 +86,7 @@ Janitor requires `MAS_ADMIN_URL`. Plan requires `MAS_INTERNAL_URL` for ordinary 
 Both point at the Matrix host's private ingress. Plan has no administrative
 credentials. Set `modules[].module` to `tc_controller.TcController` with an empty config,
 and `max_upload_size: 128M`. Salt installs the released standalone module using its SHA-256
-source hash and mounts it read-only into pinned stock Synapse. Blocking SMB filesystem checks
-and thumbnail removal use Twisted's threadpool; the HTTP response still waits for deletion.
+source hash and mounts it read-only into pinned stock Synapse. All original and thumbnail deletion and filesystem checks use Twisted's threadpool; the HTTP response still waits for deletion.
 Nothing is built on deployment VMs.
 
 ## Checks and releases

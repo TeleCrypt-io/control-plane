@@ -90,34 +90,34 @@ async def test_18_media_filesystem_work_uses_threadpool(f):
     media_id = await f.upload()
     f.thumbnail(media_id)
     reactor_thread = threading.get_ident()
-    observed = {"stat": [], "rmtree": [], "lstat": []}
+    observed = {name: [] for name in ("stat", "rmtree", "lstat", "remove", "unlink")}
     entered, release = threading.Event(), threading.Event()
-    real_stat, real_rmtree, real_lstat = pathlib.Path.stat, shutil.rmtree, os.lstat
-    native_delete = f.repo.delete_local_media_ids
-    native_delete_finished = False
-    async def delete(ids):
-        nonlocal native_delete_finished
-        result = await native_delete(ids)
-        native_delete_finished = True
-        return result
-    def stat(path, *args, **kwargs):
-        if path == pathlib.Path(f.repo.primary_base_path) / "local_content":
-            observed["stat"].append(threading.get_ident())
-        return real_stat(path, *args, **kwargs)
-    def rmtree(*args, **kwargs):
-        # The first call removes our nonempty thumbnail tree. Stock Synapse also
-        # attempts removal of that now-absent tree during metadata cleanup.
-        if not entered.is_set():
-            observed["rmtree"].append(threading.get_ident())
+    root = pathlib.Path(f.repo.primary_base_path)
+    originals = {name: getattr(os, name) for name in ("stat", "lstat", "remove", "unlink")}
+    real_rmtree = shutil.rmtree
+    def record(name, path):
+        # rmtree's relative unlink uses dir_fd; capture those calls as well.
+        if isinstance(path, (str, bytes, os.PathLike)) and (
+            str(root) in os.fsdecode(path) or os.fsdecode(path) == "thumbnail"
+        ):
+            observed[name].append(threading.get_ident())
+    def wrap(name):
+        def call(path, *args, **kwargs):
+            record(name, path)
+            return originals[name](path, *args, **kwargs)
+        return call
+    def rmtree(path, *args, **kwargs):
+        record("rmtree", path)
         entered.set()
         if not release.wait(5):
             raise TimeoutError("Reactor did not release blocking media I/O")
-        return real_rmtree(*args, **kwargs)
-    def lstat(*args, **kwargs):
-        if native_delete_finished:
-            observed["lstat"].append(threading.get_ident())
-        return real_lstat(*args, **kwargs)
-    with patch("pathlib.Path.stat", stat), patch("shutil.rmtree", rmtree), patch("os.lstat", lstat), patch.object(f.repo, "delete_local_media_ids", delete):
+        return real_rmtree(path, *args, **kwargs)
+    cleanup_threads = []
+    native_cleanup = f.store.delete_url_cache_media
+    async def cleanup(ids):
+        cleanup_threads.append(threading.get_ident())
+        return await native_cleanup(ids)
+    with patch("os.stat", wrap("stat")), patch("os.lstat", wrap("lstat")), patch("os.remove", wrap("remove")), patch("os.unlink", wrap("unlink")), patch("shutil.rmtree", rmtree), patch.object(f.store, "delete_url_cache_media", cleanup):
         deletion = defer.ensureDeferred(f.module._delete_media(media_id))
         try:
             for _ in range(100):
@@ -131,4 +131,5 @@ async def test_18_media_filesystem_work_uses_threadpool(f):
         await deletion
     for operation, calls in observed.items():
         assert calls and all(thread != reactor_thread for thread in calls), operation
+    assert cleanup_threads == [reactor_thread], "Async metadata cleanup left reactor"
     assert await f.store.get_local_media(media_id) is None
