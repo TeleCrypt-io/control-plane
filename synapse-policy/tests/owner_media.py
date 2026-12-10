@@ -81,3 +81,54 @@ async def test_17_synchronous_delete_failure_and_retry(f):
     await f.module._delete_media(media_id)
     assert not original.exists() and not thumbnail.exists()
     assert await f.store.get_local_media(media_id) is None
+
+async def test_18_media_filesystem_work_uses_threadpool(f):
+    import os
+    import shutil
+    import threading
+    from twisted.internet import defer, task
+    media_id = await f.upload()
+    f.thumbnail(media_id)
+    reactor_thread = threading.get_ident()
+    observed = {"stat": [], "rmtree": [], "lstat": []}
+    entered, release = threading.Event(), threading.Event()
+    real_stat, real_rmtree, real_lstat = pathlib.Path.stat, shutil.rmtree, os.lstat
+    native_delete = f.repo.delete_local_media_ids
+    native_delete_finished = False
+    async def delete(ids):
+        nonlocal native_delete_finished
+        result = await native_delete(ids)
+        native_delete_finished = True
+        return result
+    def stat(path, *args, **kwargs):
+        if path == pathlib.Path(f.repo.primary_base_path) / "local_content":
+            observed["stat"].append(threading.get_ident())
+        return real_stat(path, *args, **kwargs)
+    def rmtree(*args, **kwargs):
+        # The first call removes our nonempty thumbnail tree. Stock Synapse also
+        # attempts removal of that now-absent tree during metadata cleanup.
+        if not entered.is_set():
+            observed["rmtree"].append(threading.get_ident())
+        entered.set()
+        if not release.wait(5):
+            raise TimeoutError("Reactor did not release blocking media I/O")
+        return real_rmtree(*args, **kwargs)
+    def lstat(*args, **kwargs):
+        if native_delete_finished:
+            observed["lstat"].append(threading.get_ident())
+        return real_lstat(*args, **kwargs)
+    with patch("pathlib.Path.stat", stat), patch("shutil.rmtree", rmtree), patch("os.lstat", lstat), patch.object(f.repo, "delete_local_media_ids", delete):
+        deletion = defer.ensureDeferred(f.module._delete_media(media_id))
+        try:
+            for _ in range(100):
+                if entered.is_set():
+                    break
+                await task.deferLater(f.reactor, 0.01, lambda: None)
+            assert entered.is_set(), "Thumbnail work did not start"
+            assert await f.store.get_local_media(media_id) is not None, "Deletion completed before physical I/O"
+        finally:
+            release.set()
+        await deletion
+    for operation, calls in observed.items():
+        assert calls and all(thread != reactor_thread for thread in calls), operation
+    assert await f.store.get_local_media(media_id) is None

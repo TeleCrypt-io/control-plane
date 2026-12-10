@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -25,7 +24,6 @@ type Config struct {
 	PlanPublicURL      string
 	MASClientID        string
 	MASClientSecret    string
-	PlanSessionKey     string
 	BillingPortalURL   string
 }
 
@@ -45,7 +43,7 @@ type Server struct {
 }
 
 func NewServer(cfg Config, cashier CashierClient) *Server {
-	s := &Server{cfg: cfg, cashier: cashier, session: NewSession(cfg.PlanSessionKey), mux: http.NewServeMux()}
+	s := &Server{cfg: cfg, cashier: cashier, session: NewSession(), mux: http.NewServeMux()}
 	s.oidc = NewOIDCClient(cfg.BackendPublicURL, cfg.MASInternalURL, cfg.MASClientID, cfg.MASClientSecret, strings.TrimRight(cfg.BackendPublicURL, "/")+"/plan/callback")
 	s.mux.HandleFunc("GET /plan/overview", s.handlePlan)
 	s.mux.HandleFunc("GET /plan/assets/plan.css", s.handlePlanCSS)
@@ -126,18 +124,18 @@ func (s *Server) handlePlan(w http.ResponseWriter, r *http.Request) {
 		MXID:        mxid,
 		RegisterURL: strings.TrimRight(s.cfg.BackendPublicURL, "/") + "/register",
 	}
+	client, err := s.client()
+	if err != nil {
+		commandUnavailable(w)
+		return
+	}
+	data.Catalog, err = client.Catalog(r.Context())
+	if err != nil {
+		writeCashierPlanStateError(w, err)
+		return
+	}
 	if data.LoggedIn {
-		client, err := s.client()
-		if err != nil {
-			logPlanFailure("load Cashier client for plan view", err)
-			http.Error(w, "Plan is temporarily unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		state, err := client.PlanState(r.Context(), principal)
-		if err != nil {
-			writeCashierPlanStateError(w, err)
-			return
-		}
+		state := principal.State
 		data.Plan, data.Members = state.Plan, state.Members
 		if state.Plan != nil && state.Plan.BillingOwnerMXID == mxid {
 			data.IsBillingOwner = true
@@ -146,10 +144,15 @@ func (s *Server) handlePlan(w http.ResponseWriter, r *http.Request) {
 				data.BillingPortalURL = s.cfg.BillingPortalURL
 			}
 			if !state.Plan.HasManageableSubscription {
-				data.CheckoutPlans = []CheckoutPlan{{"team", "Team"}, {"business", "Business"}, {"business_plus", "Business+"}, {"max", "Max"}}
+				for _, tier := range data.Catalog {
+					if tier.TierID > 0 {
+						data.CheckoutPlans = append(data.CheckoutPlans, tier)
+					}
+				}
 			}
 		}
 	}
+
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := planTmpl.Execute(w, data); err != nil {
 		logPlanFailure("render plan page", err)
@@ -233,7 +236,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "login failed", http.StatusBadGateway)
 		return
 	}
-	s.session.Set(w, token, fmt.Sprintf("@%s:%s", username, s.cfg.ServerName))
+	s.session.Set(w, token)
 	http.Redirect(w, r, s.cfg.PlanPublicURL, http.StatusFound)
 }
 
@@ -527,6 +530,7 @@ type pageData struct {
 	Plan               *Plan
 	Members            []Member
 	CheckoutPlans      []CheckoutPlan
+	Catalog            []CheckoutPlan
 	BillingPortalURL   string
 	IsBillingOwner     bool
 	MemberExcess       int
@@ -560,21 +564,39 @@ func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) sessionPrincipal(w http.ResponseWriter, r *http.Request) (Principal, error) {
-	refresh, mxid, err := s.session.Get(r)
-	if err != nil || !validSessionMXID(mxid, s.cfg.ServerName) {
+	refresh, err := s.session.Get(r)
+	if err != nil {
 		return Principal{}, errUnauthorized
 	}
 	access, rotated, err := s.oidc.Refresh(r.Context(), refresh)
 	if err != nil {
 		return Principal{}, err
 	}
-	s.session.Set(w, rotated, mxid)
-	return Principal{MXID: mxid, AccessToken: access}, nil
+	s.session.Set(w, rotated)
+	client, err := s.client()
+	if err != nil {
+		return Principal{}, err
+	}
+	state, err := client.PlanState(r.Context(), Principal{AccessToken: access})
+	if err != nil {
+		return Principal{}, &planStateError{err}
+	}
+	if !validSessionMXID(state.MXID, s.cfg.ServerName) {
+		return Principal{}, errors.New("Cashier returned an invalid caller MXID")
+	}
+	return Principal{MXID: state.MXID, AccessToken: access, State: &state}, nil
 }
+
+type planStateError struct{ error }
 
 func (s *Server) writeSessionError(w http.ResponseWriter, err error) {
 	if errors.Is(err, errUnauthorized) {
 		http.Error(w, "login required", http.StatusUnauthorized)
+		return
+	}
+	var stateErr *planStateError
+	if errors.As(err, &stateErr) {
+		writeCashierPlanStateError(w, stateErr.error)
 		return
 	}
 	logPlanFailure("validate MAS session", err)
@@ -587,7 +609,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request origin", http.StatusForbidden)
 		return
 	}
-	token, _, err := s.session.Get(r)
+	token, err := s.session.Get(r)
 	if err != nil {
 		s.writeSessionError(w, err)
 		return

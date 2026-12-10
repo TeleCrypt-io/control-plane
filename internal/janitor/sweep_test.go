@@ -86,3 +86,27 @@ func TestDigestCountsAllRecentAccountsAndRetriesDelivery(t *testing.T) {
 		t.Fatal("wrong digest", err)
 	}
 }
+
+type missingMAS struct{ fakeMAS }
+
+func (m *missingMAS) DeactivateUser(context.Context, string) error {
+	m.calls++
+	return masadmin.ErrUserNotFound
+}
+func TestAlreadyAbsentMASAccountIsTerminal(t *testing.T) {
+	for _, listed := range []bool{false, true} {
+		mas := &missingMAS{}
+		if listed {
+			mas.users = []masadmin.User{{ID: "gone", Username: "expired"}}
+		}
+		sweeper := NewLifecycleSweeper(mas, &fakeCashier{actions: []LifecycleAction{{MXID: "@expired:test", Action: "finish_removal"}}}, &fakeMailer{}, Config{ServerName: "test"})
+		for range 2 {
+			if err := sweeper.Sweep(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !listed && mas.calls != 0 {
+			t.Fatal("attempted removal without MAS identity")
+		}
+	}
+}

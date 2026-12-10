@@ -1,13 +1,12 @@
 package plan
 
 import (
-	"encoding/base64"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestMASSessionLoginRevocationOutageAndLogoutRetry(t *testing.T) {
@@ -141,22 +140,17 @@ func TestMASSessionLoginRevocationOutageAndLogoutRetry(t *testing.T) {
 	}
 }
 
-func TestOldTamperedAndExpiredCookiesRequireLogin(t *testing.T) {
+func TestInvalidOpaqueCookieRequiresLogin(t *testing.T) {
 	srv := testServer()
-	oldPayload := fmt.Sprintf("@alice:stage.telecrypt.io|%d", time.Now().Add(time.Hour).Unix())
-	expired := fmt.Sprintf("v2|token|%d", time.Now().Add(-time.Second).Unix())
-	for _, value := range []string{
-		base64.RawURLEncoding.EncodeToString([]byte(oldPayload + "|" + srv.session.sign(oldPayload))),
-		base64.RawURLEncoding.EncodeToString([]byte(expired + "|" + srv.session.sign(expired))),
-		"tampered",
-	} {
-		req := httptest.NewRequest("POST", "/plan/members/leave", nil)
-		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: value})
-		req.Header.Set("Origin", "https://backend.stage.telecrypt.io")
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
-		if rec.Code != 401 {
-			t.Fatalf("invalid cookie authorized: %d", rec.Code)
-		}
+	srv.oidc.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 400, Body: io.NopCloser(strings.NewReader(`{"error":"invalid_grant"}`))}, nil
+	})
+	req := httptest.NewRequest("POST", "/plan/members/leave", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "tampered"})
+	req.Header.Set("Origin", "https://backend.stage.telecrypt.io")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != 401 {
+		t.Fatalf("invalid cookie authorized: %d", rec.Code)
 	}
 }

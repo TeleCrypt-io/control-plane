@@ -121,6 +121,14 @@
         </section>
         {{end}}
         {{end}}
+        <section class="card tc-surface" aria-labelledby="pricing-title">
+          <h2 id="pricing-title">Plans and pricing</h2>
+          <dl class="metrics">
+          {{range .Catalog}}
+            <div data-plan-tier="{{.Tier}}"><dt>{{.DisplayName}}</dt><dd>{{.MonthlyPrice}} · {{.StorageAllowance}} storage · {{.MemberLimit}} member{{if ne .MemberLimit 1}}s{{end}}</dd></div>
+          {{end}}
+          </dl>
+        </section>
       </main>
     </div>
   </body>
@@ -130,7 +138,7 @@
 <form data-checkout>
  <label>Billing email <input name="email" type="email" autocomplete="email" required maxlength="254"></label>
  <label>Billing country (two-letter code) <input name="country" autocomplete="country" required pattern="[A-Za-z]{2}" maxlength="2" placeholder="US"></label>
- <label>Plan <select name="tier">{{range .CheckoutPlans}}<option value="{{.Tier}}">{{.DisplayName}}</option>{{end}}</select></label>
+ <label>Plan <select name="tier">{{range .CheckoutPlans}}<option value="{{.Tier}}">{{.DisplayName}} · {{.MonthlyPrice}} · {{.StorageAllowance}} · {{.MemberLimit}} members</option>{{end}}</select></label>
  <button class="btn btn-primary" type="submit">Continue to payment</button>
 </form>
 {{end}}

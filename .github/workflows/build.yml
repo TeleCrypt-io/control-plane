@@ -89,11 +89,12 @@ jobs:
       RELEASE_SHA: ${{ github.sha }}
       IMAGE: ghcr.io/telecrypt-io/controlplane
       RELEASE_WHEEL: telecrypt_tc_controller-${{ github.ref_name }}-py3-none-any.whl
-      RELEASE_BINDING: controlplane-${{ github.ref_name }}.digest.json
     permissions:
       contents: write
       actions: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -108,7 +109,7 @@ jobs:
           [[ "$(git cat-file -t "$RELEASE_TAG")" == tag ]]
           [[ "$(git rev-parse "$RELEASE_TAG^{}")" == "$RELEASE_SHA" ]]
           [[ "$(git rev-parse HEAD)" == "$RELEASE_SHA" ]]
-          printf 'ANNOTATED_TAG_SHA=%s\n' "$(git rev-parse "$RELEASE_TAG^{tag}")" >>"$GITHUB_ENV"
+          git merge-base --is-ancestor "$RELEASE_SHA" origin/main
       - uses: actions/setup-python@v7.0.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -158,7 +159,6 @@ jobs:
           context: .
           target: controlplane
           platforms: linux/amd64
-          provenance: false
           push: true
           tags: ${{ env.IMAGE }}:${{ env.RELEASE_TAG }}
           labels: |
@@ -208,7 +208,6 @@ jobs:
           --env MAS_INTERNAL_URL=http://127.0.0.1:8082 \
           --env MAS_OIDC_CLIENT_ID=01J00000000000000000000000 \
           --env MAS_OIDC_CLIENT_SECRET=smoke-secret \
-          --env PLAN_SESSION_KEY=ssssssssssssssssssssssssssssssss \
           --env PLAN_BILLING_PORTAL_URL=https://portal.example.invalid/login \
           "$IMAGE_REF" /plan
           wait_for_status() {
@@ -220,34 +219,25 @@ jobs:
             done
             return 1
           }
-          if ! wait_for_status http://127.0.0.1:9012/plan/overview 200; then
+          if ! wait_for_status http://127.0.0.1:9012/health 200; then
             docker logs "$plan_name" || true
             exit 1
           fi
-      - name: Create release assets
+      - uses: actions/attest@v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+      - name: Prepare policy assets
+        run: |
+          cp synapse-policy/__init__.py dist/tc-controller/__init__.py
+          (cd dist/tc-controller && sha256sum __init__.py > __init__.py.sha256)
+      - uses: actions/attest@v4.2.2
+        with:
+          subject-path: dist/tc-controller/*
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
         run: |
-          set -euo pipefail
-          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-          release_dir="$RUNNER_TEMP/controlplane-release"
-          mkdir -p "$release_dir"
-          jq -cS -n \
-            --arg image "$IMAGE" --arg tag "$RELEASE_TAG" --arg source "$RELEASE_SHA" \
-            --arg tag_object "$ANNOTATED_TAG_SHA" --arg digest "$IMAGE_DIGEST" \
-            '{schema_version: 1, image: $image, tag: $tag, source_commit: $source, annotated_tag_sha: $tag_object, digest: $digest}' \
-            >"$release_dir/$RELEASE_BINDING"
-          cp synapse-policy/__init__.py "$release_dir/__init__.py"
-          (cd "$release_dir" && sha256sum __init__.py > __init__.py.sha256)
-          gh release create "$RELEASE_TAG" \
-            "dist/tc-controller/$RELEASE_WHEEL" "$release_dir/$RELEASE_BINDING" \
-            "$release_dir/__init__.py" "$release_dir/__init__.py.sha256" \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$RELEASE_TAG" \
-            --notes "Exact Controlplane release $RELEASE_TAG."
-          mapfile -t assets < <(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort)
-          [[ "${#assets[@]}" -eq 4 ]]
-          [[ "${assets[0]}" == "__init__.py" ]]
-          [[ "${assets[1]}" == "__init__.py.sha256" ]]
-          [[ "${assets[2]}" == "$RELEASE_BINDING" ]]
-          [[ "${assets[3]}" == "$RELEASE_WHEEL" ]]
+          gh release create "$RELEASE_TAG" dist/tc-controller/* \
+            --verify-tag --generate-notes

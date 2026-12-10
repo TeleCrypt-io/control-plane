@@ -13,6 +13,7 @@ import (
 type Principal struct {
 	MXID        string
 	AccessToken string
+	State       *PlanState
 }
 
 // Plan is the billing-safe subset of a user's plan shown to its administrator. Provider
@@ -70,12 +71,16 @@ type Member struct {
 
 // PlanState is all information the Plan renderer needs for one authenticated principal.
 type PlanState struct {
+	MXID    string   `json:"mxid"`
 	Plan    *Plan    `json:"plan"`
 	Members []Member `json:"members"`
 }
 
 // CheckoutPlan is one of Cashier's fixed paid tiers.
-type CheckoutPlan struct{ Tier, DisplayName string }
+type CheckoutPlan struct {
+	Tier string `json:"tier"`
+	Plan
+}
 
 type CheckoutRequest struct {
 	Tier    string `json:"tier"`
@@ -91,6 +96,7 @@ type CheckoutRequest struct {
 // Implementations must use the shared pod's private connection. Cashier derives ownership from
 // the authenticated principal and ordinary database constraints make repeated commands harmless.
 type CashierClient interface {
+	Catalog(context.Context) ([]CheckoutPlan, error)
 	CreateCheckout(context.Context, Principal, CheckoutRequest) (string, error)
 	PlanState(ctx context.Context, principal Principal) (PlanState, error)
 	AttachMember(ctx context.Context, principal Principal, mxid string) error

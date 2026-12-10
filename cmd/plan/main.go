@@ -59,7 +59,6 @@ func run() error {
 			PlanPublicURL:      cfg.PlanPublicURL,
 			MASClientID:        cfg.MASClientID,
 			MASClientSecret:    cfg.MASClientSecret,
-			PlanSessionKey:     cfg.PlanSessionKey,
 			BillingPortalURL:   cfg.BillingPortalURL,
 		}, cashierClient),
 		ReadHeaderTimeout: 5 * time.Second,

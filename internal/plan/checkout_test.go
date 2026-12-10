@@ -31,7 +31,7 @@ func TestCheckoutAuthenticatesBuyerAndRequiresSameOrigin(t *testing.T) {
 			req.Header.Set("Origin", tc.origin)
 			if tc.login {
 				session := httptest.NewRecorder()
-				server.session.Set(session, "refresh", "@alice:stage.telecrypt.io")
+				server.session.Set(session, "refresh")
 				for _, c := range session.Result().Cookies() {
 					if c.Name == sessionCookieName {
 						req.AddCookie(c)
@@ -77,7 +77,7 @@ func TestBrowserScopesCookiesAndClearsSession(t *testing.T) {
 	jar, _ := cookiejar.New(nil)
 	origin, _ := url.Parse("https://backend.stage.telecrypt.io/plan/callback")
 	rec := httptest.NewRecorder()
-	server.session.Set(rec, "new-refresh", "@alice:stage.telecrypt.io")
+	server.session.Set(rec, "new-refresh")
 	setOAuthCookies(rec, "state", "verifier")
 	jar.SetCookies(origin, rec.Result().Cookies())
 	for _, path := range []string{"/plan", "/plan/callback", "/plan/overview", "/plan/checkout", "/plan/logout", "/_matrix/client/v3/sync", "/auth/oauth2/token", "/register", "/health", "/planner"} {
@@ -123,7 +123,7 @@ func TestMutationJSONLimit(t *testing.T) {
 				req := httptest.NewRequest("POST", route, strings.NewReader(body))
 				req.Header.Set("Origin", "https://backend.stage.telecrypt.io")
 				session := httptest.NewRecorder()
-				server.session.Set(session, "refresh", "@alice:stage.telecrypt.io")
+				server.session.Set(session, "refresh")
 				for _, cookie := range session.Result().Cookies() {
 					req.AddCookie(cookie)
 				}

@@ -21,7 +21,6 @@ func setRequiredPlanEnv(t *testing.T) {
 		"MAS_INTERNAL_URL":        "http://mas.matrix:8082",
 		"MAS_OIDC_CLIENT_ID":      testPlanClientID,
 		"MAS_OIDC_CLIENT_SECRET":  "test-secret",
-		"PLAN_SESSION_KEY":        strings.Repeat("s", 32),
 		"PLAN_BILLING_PORTAL_URL": "https://portal.example.invalid/login",
 	} {
 		t.Setenv(key, value)
@@ -161,22 +160,11 @@ func TestLoadPlanRequiresCanonicalMASClientULID(t *testing.T) {
 	}
 }
 
-func TestLoadPlanRejectsShortPlanSessionKey(t *testing.T) {
-	setRequiredPlanEnv(t)
-	t.Setenv("PLAN_SESSION_KEY", "too-short")
-	if _, err := LoadPlan(); err == nil || !strings.Contains(err.Error(), "PLAN_SESSION_KEY") {
-		t.Fatal("LoadPlan accepted a short session signing key")
-	}
-}
-
 func TestLoadPlanRejectsSurroundingWhitespaceInSecrets(t *testing.T) {
-	for _, name := range []string{"MAS_OIDC_CLIENT_ID", "MAS_OIDC_CLIENT_SECRET", "PLAN_SESSION_KEY"} {
+	for _, name := range []string{"MAS_OIDC_CLIENT_ID", "MAS_OIDC_CLIENT_SECRET"} {
 		t.Run(name, func(t *testing.T) {
 			setRequiredPlanEnv(t)
 			value := " secret "
-			if name == "PLAN_SESSION_KEY" {
-				value = " " + strings.Repeat("s", 32)
-			}
 			t.Setenv(name, value)
 			if _, err := LoadPlan(); err == nil || !strings.Contains(err.Error(), name) {
 				t.Fatalf("LoadPlan error = %v, want %s whitespace rejection", err, name)

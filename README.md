@@ -62,10 +62,8 @@ upload, up to 128 MiB per file, or enable a Storage vault. Vaults use the state 
 `org.matrix.msc3088.purpose`, state key `org.matrix.msc3089.data_tree`, with
 `org.matrix.msc3088.enabled: true`. Both room creation and subsequent state events enforce
 this capability. Rooms require encryption; plaintext messages and stickers are rejected.
-Message rate limits for Free and paid/over-quota users come directly from module configuration
-supplied by Salt Pillar. The pinned upstream message limiter does not connect its module
-callback dispatcher itself; the module binds that existing native bucket to the native
-dispatcher. Behavioral tests exercise the real message limiter, including tier-specific bursts.
+Free message limits use native Synapse `rc_message`. Cashier sets or clears native per-user
+message-rate overrides when projecting Paid or Free access; the policy has no rate-limit hook.
 
 The policy has no outbound HTTP client or Cashier credential. Cashier refreshes usage from
 Synapse's native aggregate statistics during maintenance; Plan reads stored snapshots.
@@ -87,10 +85,11 @@ the public client path above to it. Admin paths remain private.
 
 Janitor requires `MAS_ADMIN_URL`. Plan requires `MAS_INTERNAL_URL` for ordinary OIDC calls.
 Both point at the Matrix host's private ingress. Plan has no administrative
-credentials. The module needs only `message_rates.free` and `message_rates.paid`, each with `per_second` and `burst_count`, under `modules[].config`;
-set `modules[].module` to `tc_controller.TcController` and `max_upload_size: 128M`.
-Salt verifies and extracts the published wheel and mounts it read-only into pinned stock
-Synapse with `PYTHONPATH` pointing at that directory. Nothing is built on deployment VMs.
+credentials. Set `modules[].module` to `tc_controller.TcController` with an empty config,
+and `max_upload_size: 128M`. Salt installs the released standalone module using its SHA-256
+source hash and mounts it read-only into pinned stock Synapse. Blocking SMB filesystem checks
+and thumbnail removal use Twisted's threadpool; the HTTP response still waits for deletion.
+Nothing is built on deployment VMs.
 
 ## Checks and releases
 
@@ -98,7 +97,7 @@ GitHub Actions runs the Go and policy checks on pull requests and pushes to
 `main`. Pushing an annotated numeric `X.Y.Z` tag runs those checks, builds and
 publishes the control-plane image to GHCR, smoke-tests the published image,
 then creates a GitHub release containing the tested policy wheel, its standalone
-`__init__.py` runtime module and SHA-256 digest, and an image digest binding. The workflow verifies the wheel checksum, tag object, and
+`__init__.py` runtime module and SHA-256 digest. GitHub native artifact attestations cover the image and policy assets. The workflow verifies the wheel checksum, tag object, and
 source commit and serializes publication for each tag.
 
 The checks can also run locally with `scripts/check.sh`. Install Go 1.27.4,

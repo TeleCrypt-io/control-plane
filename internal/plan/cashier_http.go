@@ -59,12 +59,9 @@ func NewHTTPCashierClient(baseURL string, httpClient *http.Client) (*HTTPCashier
 }
 
 func (c *HTTPCashierClient) PlanState(ctx context.Context, principal Principal) (PlanState, error) {
-	var response struct {
-		Plan    *Plan    `json:"plan"`
-		Members []Member `json:"members"`
-	}
+	var response PlanState
 	err := c.do(ctx, principal, http.MethodGet, "/internal/cashier/plan/state", nil, &response, http.StatusOK)
-	return PlanState{Plan: response.Plan, Members: response.Members}, err
+	return response, err
 }
 
 func (c *HTTPCashierClient) AttachMember(ctx context.Context, p Principal, mxid string) error {
@@ -88,14 +85,16 @@ func (c *HTTPCashierClient) LeaveMember(ctx context.Context, p Principal) error 
 }
 
 func (c *HTTPCashierClient) do(ctx context.Context, principal Principal, method, path string, body []byte, result any, expectedStatuses ...int) (resultErr error) {
-	if principal.MXID == "" || principal.AccessToken == "" {
+	if path != "/catalog" && principal.AccessToken == "" {
 		return fmt.Errorf("missing Plan principal")
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("create cashier request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+principal.AccessToken)
+	if principal.AccessToken != "" {
+		req.Header.Set("Authorization", "Bearer "+principal.AccessToken)
+	}
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -159,4 +158,10 @@ func (c *HTTPCashierClient) CreateCheckout(ctx context.Context, principal Princi
 		return "", errors.New("invalid checkout payment link")
 	}
 	return result.PaymentLink, nil
+}
+
+func (c *HTTPCashierClient) Catalog(ctx context.Context) ([]CheckoutPlan, error) {
+	var catalog []CheckoutPlan
+	err := c.do(ctx, Principal{}, http.MethodGet, "/catalog", nil, &catalog, http.StatusOK)
+	return catalog, err
 }

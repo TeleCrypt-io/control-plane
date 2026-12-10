@@ -1,9 +1,6 @@
 package plan
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,7 +10,7 @@ import (
 )
 
 const (
-	sessionCookieName = "tc_plan_session_v3"
+	sessionCookieName = "tc_plan_session"
 	oauthStateCookie  = "tc_plan_oauth_state"
 	oauthPKCECookie   = "tc_plan_oauth_pkce"
 	oauthIntentCookie = "tc_plan_oauth_intent"
@@ -22,45 +19,22 @@ const (
 
 var errUnauthorized = errors.New("unauthorized")
 
-// Session signs a MAS refresh token with a seven-day maximum browser lifetime.
-// It is deliberately Plan-owned rather than shared with Cashier: Cashier receives only the
-// current MAS user access token over the fixed private pod-local connection.
-type Session struct {
-	key []byte
+// Session carries only MAS's opaque refresh token. MAS owns its validity and expiry;
+// the browser cookie has a seven-day maximum lifetime.
+type Session struct{}
+
+func NewSession() *Session { return &Session{} }
+
+func (s *Session) Set(w http.ResponseWriter, refreshToken string) {
+	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: refreshToken, Path: "/plan", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 60 * 60})
 }
 
-func NewSession(key string) *Session {
-	return &Session{key: []byte(key)}
-}
-
-func (s *Session) Set(w http.ResponseWriter, refreshToken, mxid string) {
-	exp := time.Now().Add(7 * 24 * time.Hour)
-	payload := fmt.Sprintf("v3|%s|%s|%d", refreshToken, mxid, exp.Unix())
-	value := base64.RawURLEncoding.EncodeToString([]byte(payload + "|" + s.sign(payload)))
-	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: value, Path: "/plan", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: int((7 * 24 * time.Hour).Seconds())})
-}
-
-func (s *Session) Get(r *http.Request) (string, string, error) {
-	c, err := r.Cookie(sessionCookieName)
-	if err != nil {
-		return "", "", errUnauthorized
+func (s *Session) Get(r *http.Request) (string, error) {
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil || !validOIDCField(cookie.Value, maxOIDCFieldBytes) {
+		return "", errUnauthorized
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(c.Value)
-	if err != nil {
-		return "", "", errUnauthorized
-	}
-	parts := strings.Split(string(raw), "|")
-	if len(parts) != 5 || parts[0] != "v3" || !hmac.Equal([]byte(parts[4]), []byte(s.sign(strings.Join(parts[:4], "|")))) {
-		return "", "", errUnauthorized
-	}
-	if !validOIDCField(parts[1], maxOIDCFieldBytes) {
-		return "", "", errUnauthorized
-	}
-	exp, err := strconv.ParseInt(parts[3], 10, 64)
-	if err != nil || time.Now().Unix() >= exp {
-		return "", "", errUnauthorized
-	}
-	return parts[1], parts[2], nil
+	return cookie.Value, nil
 }
 
 func validSessionMXID(mxid, expectedServerName string) bool {
@@ -77,12 +51,6 @@ func validSessionMXID(mxid, expectedServerName string) bool {
 		}
 	}
 	return true
-}
-
-func (s *Session) sign(payload string) string {
-	m := hmac.New(sha256.New, s.key)
-	_, _ = m.Write([]byte(payload))
-	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
 }
 
 func setOAuthCookies(w http.ResponseWriter, state, verifier string) {

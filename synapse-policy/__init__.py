@@ -15,14 +15,13 @@ from pathlib import Path
 from typing import Any
 
 from synapse.api.errors import Codes, SynapseError
-from synapse.module_api import ModuleApi, NOT_SPAM
-from synapse.module_api.callbacks.ratelimit_callbacks import RatelimitOverride
+from synapse.module_api import ModuleApi, NOT_SPAM, make_deferred_yieldable
+from twisted.internet import threads
 from synapse.http.server import DirectServeJsonResource
 
 logger = logging.getLogger(__name__)
 
 PAID = "paid"
-PAID_USER_TYPES = frozenset((PAID, "paid_over_quota"))
 MAX_MEDIA_BYTES = 128 * 1024**2
 VAULT_TYPE = "org.matrix.msc3088.purpose"
 VAULT_STATE_KEY = "org.matrix.msc3089.data_tree"
@@ -73,12 +72,6 @@ class TcController:
     """Apply local entitlement state through stock Synapse callbacks."""
 
     def __init__(self, config: dict[str, Any], api: ModuleApi) -> None:
-        self._message_rates = config["message_rates"]
-        for tier in ("free", "paid"):
-            rate = self._message_rates[tier]
-            if (type(rate["per_second"]) not in (int, float) or rate["per_second"] <= 0
-                    or type(rate["burst_count"]) is not int or rate["burst_count"] <= 0):
-                raise ValueError("message_rates must specify positive per_second and burst_count for free and paid")
         self._api = api
         # These pinned internals are necessary: stock ModuleApi has no committed-media
         # lookup/deletion API. The wheel is tested against the exact upstream image.
@@ -87,15 +80,6 @@ class TcController:
         api.register_web_resource(OWNER_MEDIA_PATH, OwnerMediaResource(self))
         api.register_media_repository_callbacks(
             is_user_allowed_to_upload_media_of_size=self.is_user_allowed_to_upload_media_of_size,
-        )
-        api.register_ratelimit_callbacks(
-            get_ratelimit_override_for_user=self.get_ratelimit_override_for_user,
-        )
-        # Pinned Synapse's RequestRatelimiter omits the dispatcher when it creates
-        # its native message bucket. Connect that existing bucket to the native
-        # callback dispatcher; Synapse still owns all rate accounting/enforcement.
-        api._hs.get_request_ratelimiter().request_ratelimiter._ratelimit_callbacks = (
-            api._hs.get_module_api_callbacks().ratelimit
         )
         api.register_spam_checker_callbacks(
             user_may_create_room=self.user_may_create_room,
@@ -117,12 +101,6 @@ class TcController:
         if type(size) is not int or size < 0 or size > MAX_MEDIA_BYTES:
             return False
         return await self._get_user_type(user_id) == PAID
-
-    async def get_ratelimit_override_for_user(self, user_id: str, limiter_name: str) -> RatelimitOverride | None:
-        if "message" not in limiter_name.lower():
-            return None
-        tier = "paid" if await self._get_user_type(user_id) in PAID_USER_TYPES else "free"
-        return RatelimitOverride(**self._message_rates[tier])
 
     async def user_may_create_room(self, user_id: str, room_config: dict[str, Any]) -> Any:
         initial_state = room_config.get("initial_state", [])
@@ -152,21 +130,22 @@ class TcController:
         repo = self._api._hs.get_media_repository()
         root = Path(repo.primary_base_path)
         # An offline media tree must not be mistaken for successful deletion.
-        (root / "local_content").stat()
+        await make_deferred_yieldable(threads.deferToThread((root / "local_content").stat))
         # Stock deletion ignores thumbnail errors before removing uploader
         # metadata. Preserve that ownership evidence until thumbnails are gone.
         try:
-            shutil.rmtree(repo.filepaths.local_media_thumbnail_dir(media_id))
+            await make_deferred_yieldable(threads.deferToThread(
+                shutil.rmtree, repo.filepaths.local_media_thumbnail_dir(media_id)))
         except FileNotFoundError:
             pass
         await repo.delete_local_media_ids([media_id])
-        (root / "local_content").stat()
+        await make_deferred_yieldable(threads.deferToThread((root / "local_content").stat))
         for path in (
             repo.filepaths.local_media_filepath(media_id),
             repo.filepaths.local_media_thumbnail_dir(media_id),
         ):
             try:
-                os.lstat(path)
+                await make_deferred_yieldable(threads.deferToThread(os.lstat, path))
             except FileNotFoundError:
                 continue
             raise OSError("Media remains on disk")

@@ -33,7 +33,11 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 
 func (f *fakeCashier) PlanState(_ context.Context, p Principal) (PlanState, error) {
 	f.principal = p
-	return f.state, f.planErr
+	state := f.state
+	if state.MXID == "" {
+		state.MXID = "@alice:stage.telecrypt.io"
+	}
+	return state, f.planErr
 }
 func (f *fakeCashier) AttachMember(context.Context, Principal, string) error {
 	f.attachCalls++
@@ -56,9 +60,8 @@ func testServer() *Server {
 		PlanPublicURL:      "https://backend.stage.telecrypt.io/plan/overview",
 		MASClientID:        "plan",
 		MASClientSecret:    "test-secret",
-		PlanSessionKey:     "test-session-key",
 		BillingPortalURL:   "https://billing.example/portal",
-	}, nil)
+	}, &fakeCashier{})
 	srv.oidc.httpClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"active":true,"username":"alice","client_id":"plan","token_type":"refresh_token","access_token":"user-token","refresh_token":"mas-refresh"}`)), Header: make(http.Header)}, nil
 	})
@@ -500,8 +503,8 @@ func TestServerRoutesNewAndExistingSubscriptionsThroughExpectedBillingFlow(t *te
 			name: "new subscriber",
 			plan: &Plan{AccessStatus: "free", BillingOwnerMXID: "@alice:stage.telecrypt.io", MemberLimit: 1},
 			want: []string{
-				`<option value="team">Team</option>`,
-				`<option value="business">Business</option>`,
+				`<option value="team">Catalog Team · €25.00/month · 5 GB · 3 members</option>`,
+				`data-plan-tier="team"`,
 			},
 			notWant: []string{"billing.example/portal"},
 		},
@@ -510,7 +513,7 @@ func TestServerRoutesNewAndExistingSubscriptionsThroughExpectedBillingFlow(t *te
 			plan: &Plan{AccessStatus: "free", BillingOwnerMXID: "@alice:stage.telecrypt.io", HasBillingAccount: true, MemberLimit: 1},
 			want: []string{
 				`href="https://billing.example/portal" target="_blank" rel="noopener noreferrer">Open billing portal</a>`,
-				`<option value="team">Team</option>`,
+				`<option value="team">Catalog Team · €25.00/month · 5 GB · 3 members</option>`,
 			},
 		},
 		{
@@ -518,7 +521,7 @@ func TestServerRoutesNewAndExistingSubscriptionsThroughExpectedBillingFlow(t *te
 			plan: &Plan{AccessStatus: "free", BillingOwnerMXID: "@alice:stage.telecrypt.io", HasBillingAccount: true, MemberLimit: 1},
 			want: []string{
 				`href="https://billing.example/portal" target="_blank" rel="noopener noreferrer">Open billing portal</a>`,
-				`<option value="team">Team</option>`,
+				`<option value="team">Catalog Team · €25.00/month · 5 GB · 3 members</option>`,
 			},
 		},
 		{
@@ -591,7 +594,7 @@ func renderAuthenticatedPlan(t *testing.T, state PlanState) string {
 	srv := testServer()
 	srv.cashier = &fakeCashier{state: state}
 	cookieRecorder := httptest.NewRecorder()
-	srv.session.Set(cookieRecorder, "refresh-alice", "@alice:stage.telecrypt.io")
+	srv.session.Set(cookieRecorder, "refresh-alice")
 	cookie := cookieRecorder.Result().Cookies()[0]
 	req := httptest.NewRequest(http.MethodGet, "/plan/overview", nil)
 	req.AddCookie(cookie)
@@ -629,7 +632,7 @@ func TestPlanCommandsRequireAuthenticatedBrowserSession(t *testing.T) {
 func TestPlanRejectsSessionForAnotherClient(t *testing.T) {
 	srv := testServer()
 	cookieRecorder := httptest.NewRecorder()
-	srv.session.Set(cookieRecorder, "foreign-refresh", "@alice:stage.telecrypt.io")
+	srv.session.Set(cookieRecorder, "foreign-refresh")
 	srv.oidc.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 400, Body: io.NopCloser(strings.NewReader(`{"error":"invalid_grant"}`))}, nil
 	})
@@ -707,10 +710,14 @@ type errorCashier struct {
 	status            int
 	message           string
 	membershipChanged bool
+	stateFailure      bool
 }
 
 func (c *errorCashier) PlanState(_ context.Context, _ Principal) (PlanState, error) {
-	return PlanState{}, &CashierError{StatusCode: c.status, Message: c.message}
+	if c.stateFailure {
+		return PlanState{}, &CashierError{StatusCode: c.status, Message: c.message}
+	}
+	return PlanState{MXID: "@alice:stage.telecrypt.io"}, nil
 }
 func (c *errorCashier) AttachMember(_ context.Context, _ Principal, _ string) error {
 	return &CashierError{StatusCode: c.status, Message: c.message, MembershipChanged: c.membershipChanged}
@@ -821,7 +828,7 @@ func TestCashierCommittedMembershipProjectionFailureIsExplicit(t *testing.T) {
 
 func TestRemovedAccountPlanStateReturnsGone(t *testing.T) {
 	srv := testServer()
-	srv.cashier = &errorCashier{status: http.StatusGone, message: "private detail"}
+	srv.cashier = &errorCashier{stateFailure: true, status: http.StatusGone, message: "private detail"}
 	req := authenticatedPlanRequest(t, srv, http.MethodGet, "/plan/overview", "")
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -835,7 +842,7 @@ func TestRemovedAccountPlanStateReturnsGone(t *testing.T) {
 
 func TestCashierPlanStateServiceFailureKeepsServerStatus(t *testing.T) {
 	srv := testServer()
-	srv.cashier = &errorCashier{status: http.StatusServiceUnavailable, message: "private database detail"}
+	srv.cashier = &errorCashier{stateFailure: true, status: http.StatusServiceUnavailable, message: "private database detail"}
 	req := authenticatedPlanRequest(t, srv, http.MethodGet, "/plan/overview", "")
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -878,7 +885,7 @@ func TestValidateLocalMXIDBoundsMatrixIdentity(t *testing.T) {
 func authenticatedPlanRequest(t *testing.T, srv *Server, method, path, body string) *http.Request {
 	t.Helper()
 	cookieRecorder := httptest.NewRecorder()
-	srv.session.Set(cookieRecorder, "refresh-alice", "@alice:stage.telecrypt.io")
+	srv.session.Set(cookieRecorder, "refresh-alice")
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.AddCookie(cookieRecorder.Result().Cookies()[0])
 	req.Header.Set("Origin", "https://backend.stage.telecrypt.io")
@@ -918,3 +925,8 @@ func (f *fakeCashier) CreateCheckout(_ context.Context, principal Principal, req
 func (c *errorCashier) CreateCheckout(context.Context, Principal, CheckoutRequest) (string, error) {
 	return "", &CashierError{StatusCode: c.status, Message: c.message}
 }
+
+func (f *fakeCashier) Catalog(context.Context) ([]CheckoutPlan, error) {
+	return []CheckoutPlan{{Tier: "team", Plan: Plan{TierID: 1, DisplayName: "Catalog Team", MonthlyCents: 2500, StorageBytes: 5000000000, MemberLimit: 3}}}, nil
+}
+func (c *errorCashier) Catalog(context.Context) ([]CheckoutPlan, error) { return nil, nil }

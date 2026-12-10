@@ -73,7 +73,7 @@ class Fixture:
                 connection.cursor().execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(self.pg_database)))
             finally:
                 connection.close()
-        self.module_config = {"message_rates": {"free": {"per_second": 0.25, "burst_count": 7}, "paid": {"per_second": 2.0, "burst_count": 23}}}
+        self.module_config = {}
 
     def pg_connection(self):
         import psycopg2
@@ -165,16 +165,9 @@ async def test_00_opaque_id_and_vault_marker_validation(f):
 
 async def test_01_native_registration_and_configuration(f):
     assert type(f.api) is ModuleApi
-    for value in (0, -1, True, "30"):
-        try:
-            TcController({"message_rates": {"free": {"per_second": value, "burst_count": 10}}}, f.api)
-        except (ValueError, KeyError):
-            pass
-        else:
-            raise AssertionError("Invalid rate accepted")
 
 
-async def test_02_native_upload_capability_size_and_rates(f):
+async def test_02_native_upload_capability_and_size(f):
     callback = f.callbacks.media_repository.is_user_allowed_to_upload_media_of_size
     for user in (FREE, QUOTA, "@missing:test"):
         assert not await callback(user, 1)
@@ -184,25 +177,6 @@ async def test_02_native_upload_capability_size_and_rates(f):
         assert not await callback(OWNER, size)
     with patch.object(f.api, "get_userinfo_by_id", side_effect=RuntimeError("lookup unavailable")):
         assert not await callback(OWNER, 1)
-    rates = f.callbacks.ratelimit.get_ratelimit_override_for_user
-    for user, expected in ((FREE, (0.25, 7)), (OWNER, (2.0, 23)), (QUOTA, (2.0, 23))):
-        rate = await rates(user, "room_message")
-        assert (rate.per_second, rate.burst_count) == expected
-    assert await rates(OWNER, "registration") is None
-
-
-async def test_02_native_message_bucket_uses_configured_free_and_paid_rates(f):
-    limiter = f.hs.get_request_ratelimiter()
-    for user, burst in ((FREE, 7), (OWNER, 23), (QUOTA, 23)):
-        requester = create_requester(user)
-        for _ in range(burst):
-            await limiter.ratelimit(requester)
-        try:
-            await limiter.ratelimit(requester)
-        except SynapseError as error:
-            assert error.code == 429
-        else:
-            raise AssertionError("Native message bucket ignored module configuration")
 
 
 async def test_03_real_room_creation_vault_conversion_and_e2ee(f):
@@ -290,7 +264,7 @@ async def test_11_real_http_upload_gating_and_async_upload(f):
 
 
 
-from tc_controller.tests.owner_media import test_16_owner_delete_uses_native_auth_and_ownership, test_17_synchronous_delete_failure_and_retry
+from tc_controller.tests.owner_media import test_16_owner_delete_uses_native_auth_and_ownership, test_17_synchronous_delete_failure_and_retry, test_18_media_filesystem_work_uses_threadpool
 
 async def main(reactor):
     logging.basicConfig(level=logging.ERROR)

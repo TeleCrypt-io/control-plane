@@ -104,7 +104,6 @@ type PlanConfig struct {
 	CashierInternalURL string // fixed pod-local endpoint
 	MASClientID        string
 	MASClientSecret    string
-	PlanSessionKey     string
 	BillingPortalURL   string
 }
 
@@ -125,21 +124,16 @@ func LoadPlan() (*PlanConfig, error) {
 		CashierInternalURL: cashierInternalURL,
 		MASClientID:        os.Getenv("MAS_OIDC_CLIENT_ID"),
 		MASClientSecret:    os.Getenv("MAS_OIDC_CLIENT_SECRET"),
-		PlanSessionKey:     os.Getenv("PLAN_SESSION_KEY"),
 		BillingPortalURL:   os.Getenv("PLAN_BILLING_PORTAL_URL"),
 	}
 	required := []envValue{
 		{"MAS_OIDC_CLIENT_ID", c.MASClientID}, {"MAS_OIDC_CLIENT_SECRET", c.MASClientSecret},
-		{"PLAN_SESSION_KEY", c.PlanSessionKey},
 	}
 	if err := requireEnvValues(required, "missing required env var"); err != nil {
 		return nil, err
 	}
 	if !validMASClientID(c.MASClientID) {
 		return nil, fmt.Errorf("MAS_OIDC_CLIENT_ID must be a canonical 26-character MAS ULID")
-	}
-	if len(c.PlanSessionKey) < 32 {
-		return nil, fmt.Errorf("PLAN_SESSION_KEY must contain at least 32 bytes")
 	}
 	for _, link := range []envValue{
 		{"PLAN_BILLING_PORTAL_URL", c.BillingPortalURL},
