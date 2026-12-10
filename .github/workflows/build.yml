@@ -10,6 +10,7 @@ permissions:
   contents: read
 
 env:
+  HARNESS_SECRET_FREE_EVIDENCE: "1"
   GO_VERSION: "1.27.4"
   PYTHON_VERSION: "3.12.14"
   SYNAPSE_VERSION: "1.166.0"

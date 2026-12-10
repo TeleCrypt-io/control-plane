@@ -930,3 +930,28 @@ func (f *fakeCashier) Catalog(context.Context) ([]CheckoutPlan, error) {
 	return []CheckoutPlan{{Tier: "team", Plan: Plan{TierID: 1, DisplayName: "Catalog Team", MonthlyCents: 2500, StorageBytes: 5000000000, MemberLimit: 3}}}, nil
 }
 func (c *errorCashier) Catalog(context.Context) ([]CheckoutPlan, error) { return nil, nil }
+
+func TestPublicCatalogRendersCashierPricesAllowancesAndSeats(t *testing.T) {
+	server := testServer()
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, httptest.NewRequest("GET", "/plan/overview", nil))
+	if rec.Code != 200 {
+		t.Fatalf("public catalog status: %d", rec.Code)
+	}
+	for _, expected := range []string{"Catalog Team", "€25.00/month", "5 GB storage", "3 members"} {
+		if !strings.Contains(rec.Body.String(), expected) {
+			t.Fatalf("Cashier catalog value missing: %s", expected)
+		}
+	}
+}
+
+func TestSessionIdentityComesFromCashier(t *testing.T) {
+	server := testServer()
+	server.cashier = &fakeCashier{state: PlanState{MXID: "@bob:stage.telecrypt.io"}}
+	req := authenticatedPlanRequest(t, server, "GET", "/plan/overview", "")
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Signed in as @bob:stage.telecrypt.io") {
+		t.Fatal("Plan did not use Cashier's verified caller")
+	}
+}

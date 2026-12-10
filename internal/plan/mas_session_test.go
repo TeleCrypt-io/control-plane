@@ -79,7 +79,7 @@ func TestMASSessionLoginRevocationOutageAndLogoutRetry(t *testing.T) {
 			cookie = c
 		}
 	}
-	if cookie == nil || !cookie.Secure || !cookie.HttpOnly || cookie.MaxAge != 7*24*60*60 {
+	if cookie == nil || cookie.Value != "mas-refresh" || !cookie.Secure || !cookie.HttpOnly || cookie.MaxAge != 7*24*60*60 {
 		t.Fatalf("session cookie: %+v", cookie)
 	}
 	call := func(method, path, origin string) *httptest.ResponseRecorder {
