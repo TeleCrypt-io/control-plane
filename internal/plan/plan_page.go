@@ -5,9 +5,7 @@ import (
 	"html/template"
 )
 
-// The Plan page keeps its HTML and Plan-specific assets embedded in the binary.
-// Shared product styling and branding are loaded from the stable public assets
-// hosted by www.telecrypt.io, so Storage Web and Plan use one editable source.
+// HTML and styling ship together in the Plan binary.
 
 //go:embed assets/plan.html
 var planHTML string

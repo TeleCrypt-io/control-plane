@@ -102,7 +102,7 @@ func TestServerRendersPublicPlanLoginSurface(t *testing.T) {
 		"Create a TeleCrypt account",
 		"https://www.telecrypt.io/logo-mark.png",
 		"https://www.telecrypt.io/favicon-32x32.png",
-		"https://www.telecrypt.io/ui/product.css",
+		"/plan/assets/plan.css",
 		"/plan/assets/plan.css",
 		"/plan/assets/plan.js",
 		"Sign-in is handled by your TeleCrypt account.",
@@ -440,7 +440,6 @@ func TestPlanSharedAssetsAreHostedByWebsite(t *testing.T) {
 	body := rec.Body.String()
 	for _, marker := range []string{
 		`rel="icon" href="https://www.telecrypt.io/favicon-32x32.png" type="image/png"`,
-		`rel="stylesheet" href="https://www.telecrypt.io/ui/product.css"`,
 		`class="tc-brand-mark" src="https://www.telecrypt.io/logo-mark.png"`,
 	} {
 		if !strings.Contains(body, marker) {

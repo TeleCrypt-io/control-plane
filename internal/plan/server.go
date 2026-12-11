@@ -33,7 +33,7 @@ type Config struct {
 var errCashierUnavailable = errors.New("cashier client is not configured")
 
 const (
-	planContentSecurityPolicy = "default-src 'self'; base-uri 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'self'; img-src 'self' https://www.telecrypt.io; object-src 'none'; script-src 'self'; style-src 'self' https://www.telecrypt.io"
+	planContentSecurityPolicy = "default-src 'self'; base-uri 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'self'; img-src 'self' https://www.telecrypt.io; object-src 'none'; script-src 'self'; style-src 'self'"
 )
 
 // Server owns all public Plan routes. Cashier provides billing and team ownership.
