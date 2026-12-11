@@ -759,7 +759,7 @@ func TestCashierServerFailuresKeepServerStatus(t *testing.T) {
 }
 
 func TestCashierUnexpectedClientStatusBecomesServerError(t *testing.T) {
-	for _, status := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusTeapot} {
+	for _, status := range []int{http.StatusBadRequest, http.StatusTeapot} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			srv := testServer()
 			srv.cashier = &errorCashier{status: status, message: "private detail"}

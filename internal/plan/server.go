@@ -139,7 +139,9 @@ func (s *Server) handlePlan(w http.ResponseWriter, r *http.Request) {
 	if data.LoggedIn {
 		state, err := client.PlanState(r.Context(), principal)
 		if err != nil {
-			writeCashierPlanStateError(w, err)
+			if !s.rejectRevokedSession(w, r, err) {
+				writeCashierPlanStateError(w, err)
+			}
 			return
 		}
 		if !validSessionMXID(state.MXID, s.cfg.ServerName) {
@@ -379,7 +381,9 @@ func (s *Server) handleAddMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := client.AttachMember(r.Context(), p, req.MXID); err != nil {
-		writeCashierActionError(w, err, cashierActionAttach)
+		if !s.rejectRevokedSession(w, r, err) {
+			writeCashierActionError(w, err, cashierActionAttach)
+		}
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -396,7 +400,9 @@ func (s *Server) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := client.RemoveMember(r.Context(), p, mxid); err != nil {
-		writeCashierActionError(w, err, cashierActionRemove)
+		if !s.rejectRevokedSession(w, r, err) {
+			writeCashierActionError(w, err, cashierActionRemove)
+		}
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -411,7 +417,9 @@ func (s *Server) handleLeaveTeam(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := client.LeaveMember(r.Context(), p); err != nil {
-		writeCashierActionError(w, err, cashierActionLeave)
+		if !s.rejectRevokedSession(w, r, err) {
+			writeCashierActionError(w, err, cashierActionLeave)
+		}
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -563,6 +571,9 @@ func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
 	}
 	link, err := client.CreateCheckout(r.Context(), principal, request)
 	if err != nil {
+		if s.rejectRevokedSession(w, r, err) {
+			return
+		}
 		var upstream *CashierError
 		if errors.As(err, &upstream) && (upstream.StatusCode == 400 || upstream.StatusCode == 403 || upstream.StatusCode == 409 || upstream.StatusCode == 410) {
 			http.Error(w, "Checkout unavailable for this account or billing details", upstream.StatusCode)
@@ -601,6 +612,28 @@ func (s *Server) sessionPrincipal(w http.ResponseWriter, r *http.Request) (Princ
 		entry.tokens = tokens
 	}
 	return Principal{AccessToken: entry.tokens.AccessToken}, nil
+}
+
+// Cashier validates the cached access token with MAS on every authenticated operation.
+func (s *Server) rejectRevokedSession(w http.ResponseWriter, r *http.Request, err error) bool {
+	var upstream *CashierError
+	if !errors.As(err, &upstream) || upstream.StatusCode != http.StatusUnauthorized {
+		return false
+	}
+	if entry, lookupErr := s.session.Get(r); lookupErr == nil {
+		entry.mu.Lock()
+		entry.closed = true
+		entry.tokens = OIDCTokens{}
+		entry.mu.Unlock()
+	}
+	s.session.Remove(r)
+	s.session.Clear(w)
+	if r.Method == http.MethodGet {
+		http.Redirect(w, r, s.cfg.PlanPublicURL, http.StatusSeeOther)
+	} else {
+		http.Error(w, "login required", http.StatusUnauthorized)
+	}
+	return true
 }
 
 func (s *Server) writeSessionError(w http.ResponseWriter, err error) {

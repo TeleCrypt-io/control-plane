@@ -120,3 +120,32 @@ func TestOIDCExchangeRetainsAccessAndExpiryWithoutIntrospection(t *testing.T) {
 		t.Fatal("extra login introspection")
 	}
 }
+
+func TestRevokedCachedAccessTokenClearsSession(t *testing.T) {
+	for _, endpoint := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{"GET", "/plan/overview", "", 303},
+		{"POST", "/plan/members/add", `{"mxid":"@bot:stage.telecrypt.io"}`, 401},
+		{"POST", "/plan/members/leave", "", 401},
+		{"POST", "/plan/checkout", `{"tier":"starter"}`, 401},
+	} {
+		t.Run(endpoint.path, func(t *testing.T) {
+			server := testServer()
+			server.cashier = &errorCashier{status: 401, message: "private detail", stateFailure: true}
+			cookie := sessionRequest(t, server, OIDCTokens{AccessToken: "revoked", RefreshToken: "refresh", ExpiresAt: time.Now().Add(time.Hour)})
+			req := httptest.NewRequest(endpoint.method, endpoint.path, strings.NewReader(endpoint.body))
+			req.Header.Set("Origin", "https://backend.stage.telecrypt.io")
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			server.ServeHTTP(rec, req)
+			if rec.Code != endpoint.status || len(rec.Result().Cookies()) == 0 || rec.Result().Cookies()[0].MaxAge != -1 {
+				t.Fatalf("revoked session status=%d; cookie not cleared", rec.Code)
+			}
+			if _, err := server.session.Get(req); err == nil {
+				t.Fatal("revoked session retained")
+			}
+		})
+	}
+}
