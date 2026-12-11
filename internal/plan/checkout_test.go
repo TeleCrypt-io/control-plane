@@ -136,3 +136,24 @@ func TestMutationJSONLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestSignedInVisitorWithoutPlanGetsCheckoutForm(t *testing.T) {
+	server := testServer()
+	req := authenticatedPlanRequest(t, server, http.MethodGet, "/plan/overview", "")
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<form data-checkout>") || !strings.Contains(rec.Body.String(), `value="team"`) {
+		t.Fatal("visitor without a plan cannot choose checkout")
+	}
+}
+
+func TestCheckoutPreservesCashierForbiddenStatus(t *testing.T) {
+	server := testServer()
+	server.cashier = &fakeCashier{checkoutErr: &CashierError{StatusCode: 403, Message: "private detail"}}
+	req := authenticatedPlanRequest(t, server, http.MethodPost, "/plan/checkout", `{"tier":"team","email":"a@example.org","country":"US"}`)
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	if rec.Code != 403 || strings.Contains(rec.Body.String(), "private detail") {
+		t.Fatal("checkout business denial was misreported")
+	}
+}
