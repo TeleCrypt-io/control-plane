@@ -933,3 +933,14 @@ func TestSessionIdentityComesFromCashier(t *testing.T) {
 		t.Fatal("Plan did not use Cashier's verified caller")
 	}
 }
+
+func TestInsufficientTeamStorageHasActionableMessage(t *testing.T) {
+	server := testServer()
+	server.cashier = &errorCashier{status: http.StatusConflict, message: "insufficient_team_storage\n"}
+	req := authenticatedPlanRequest(t, server, http.MethodPost, "/plan/members/add", `{"mxid":"@member:stage.telecrypt.io"}`)
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "does not have enough storage") || !strings.Contains(rec.Body.String(), "Free some space") {
+		t.Fatal("storage shortage was not actionable")
+	}
+}
