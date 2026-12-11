@@ -20,7 +20,7 @@ func TestCheckRequiresOKWithoutFollowingRedirects(t *testing.T) {
 				w.WriteHeader(status)
 			}))
 			defer server.Close()
-			err := Check(server.URL + "/health")
+			err := Check(server.URL+"/health", nil)
 			if (err == nil) != (status == http.StatusOK) {
 				t.Fatalf("status %d: error = %v", status, err)
 			}

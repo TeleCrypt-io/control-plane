@@ -18,7 +18,6 @@ func setRequiredPlanEnv(t *testing.T) {
 		"SERVER_NAME":             "example.invalid",
 		"BILLING_ENVIRONMENT":     "test",
 		"CASHIER_PLAN_TOKEN":      testPlanToken,
-		"MAS_INTERNAL_URL":        "http://mas.matrix:8082",
 		"MAS_OIDC_CLIENT_ID":      testPlanClientID,
 		"MAS_OIDC_CLIENT_SECRET":  "test-secret",
 		"PLAN_BILLING_PORTAL_URL": "https://portal.example.invalid/login",
@@ -72,12 +71,6 @@ func TestLoadPlanDerivesPublicURLsFromServerName(t *testing.T) {
 	if got, want := cfg.PlanPublicURL, "https://backend.example.invalid/plan/overview"; got != want {
 		t.Fatalf("PlanPublicURL = %q, want %q", got, want)
 	}
-	if got, want := cfg.MASInternalURL, "http://mas.matrix:8082"; got != want {
-		t.Fatalf("MASInternalURL = %q, want %q", got, want)
-	}
-	if got, want := cfg.CashierInternalURL, "http://127.0.0.1:9011"; got != want {
-		t.Fatalf("CashierInternalURL = %q, want %q", got, want)
-	}
 	for field, values := range map[string][2]string{
 		"BillingPortalURL": {cfg.BillingPortalURL, "https://portal.example.invalid/login"},
 	} {
@@ -107,18 +100,6 @@ func TestLoadPlanRequiresValidHostnameAndBillingEnvironment(t *testing.T) {
 		})
 	}
 
-}
-
-func TestLoadPlanRequiresValidMASInternalURL(t *testing.T) {
-	for _, value := range []string{"", "mas.matrix:8082", "ftp://mas.matrix:8082", "http:///missing-host", "http://:80"} {
-		t.Run(value, func(t *testing.T) {
-			setRequiredPlanEnv(t)
-			t.Setenv("MAS_INTERNAL_URL", value)
-			if _, err := LoadPlan(); err == nil || !strings.Contains(err.Error(), "MAS_INTERNAL_URL") {
-				t.Fatalf("LoadPlan error = %v, want invalid MAS_INTERNAL_URL rejection", err)
-			}
-		})
-	}
 }
 
 func TestLoadPlanRequiresHTTPSBillingPortal(t *testing.T) {

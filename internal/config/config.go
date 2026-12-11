@@ -99,9 +99,7 @@ type PlanConfig struct {
 	BillingEnvironment string
 	ServerName         string
 	BackendPublicURL   string
-	MASInternalURL     string
 	PlanPublicURL      string
-	CashierInternalURL string // fixed pod-local endpoint
 	MASClientID        string
 	MASClientSecret    string
 	BillingPortalURL   string
@@ -112,16 +110,10 @@ func LoadPlan() (*PlanConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	masInternalURL, err := loadHTTPServiceURL("MAS_INTERNAL_URL")
-	if err != nil {
-		return nil, err
-	}
 	c := &PlanConfig{
 		BillingEnvironment: billingEnvironment,
 		ServerName:         serverName,
 		BackendPublicURL:   endpoints.origin,
-		MASInternalURL:     masInternalURL,
-		CashierInternalURL: cashierInternalURL,
 		MASClientID:        os.Getenv("MAS_OIDC_CLIENT_ID"),
 		MASClientSecret:    os.Getenv("MAS_OIDC_CLIENT_SECRET"),
 		BillingPortalURL:   os.Getenv("PLAN_BILLING_PORTAL_URL"),
@@ -164,10 +156,6 @@ func loadCashierServiceToken(name string) (string, error) {
 	}
 	return value, nil
 }
-
-const (
-	cashierInternalURL = "http://127.0.0.1:9011"
-)
 
 type backendEndpoints struct {
 	origin string

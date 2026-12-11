@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -23,7 +24,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "usage: plan [healthcheck]")
 			os.Exit(2)
 		}
-		if err := healthcheck.Check("http://" + planHealthAddr + "/health"); err != nil {
+		if err := healthcheck.Check("http://plan/health", plan.SocketTransport(plan.ListenerSocket)); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -31,6 +32,7 @@ func main() {
 	}
 
 	if err := run(); err != nil {
+		slog.Error("plan stopped", "error", err.Error())
 		os.Exit(1)
 	}
 }
@@ -43,19 +45,31 @@ func run() error {
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
-	cashierClient, err := plan.NewHTTPCashierClient(cfg.CashierInternalURL, nil)
+	transport := plan.SocketTransport(plan.EgressSocket)
+	cashierClient, err := plan.NewHTTPCashierClient(plan.CashierOrigin, &http.Client{Transport: transport, Timeout: 15 * time.Second})
 	if err != nil {
 		slog.Error("cashier client", "error", err.Error())
 		return err
 	}
 
+	if err := os.Remove(plan.ListenerSocket); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	listener, err := net.Listen("unix", plan.ListenerSocket)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	if err := os.Chmod(plan.ListenerSocket, 0666); err != nil {
+		return err
+	}
 	srv := &http.Server{
-		Addr: planListenAddr,
 		Handler: plan.NewServer(plan.Config{
+			Transport:          transport,
 			BillingEnvironment: cfg.BillingEnvironment,
 			ServerName:         cfg.ServerName,
 			BackendPublicURL:   cfg.BackendPublicURL,
-			MASInternalURL:     cfg.MASInternalURL,
+			MASInternalURL:     plan.MASOrigin,
 			PlanPublicURL:      cfg.PlanPublicURL,
 			MASClientID:        cfg.MASClientID,
 			MASClientSecret:    cfg.MASClientSecret,
@@ -69,8 +83,8 @@ func run() error {
 	}
 	serverErrors := make(chan error, 1)
 	go func() {
-		slog.Info("plan listening", "addr", planListenAddr)
-		serverErrors <- srv.ListenAndServe()
+		slog.Info("plan listening", "socket", plan.ListenerSocket)
+		serverErrors <- srv.Serve(listener)
 	}()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -110,6 +124,3 @@ func shutdownHTTPServer(ctx context.Context, server *http.Server) error {
 	}
 	return nil
 }
-
-const planListenAddr = "0.0.0.0:9012"
-const planHealthAddr = "127.0.0.1:9012"

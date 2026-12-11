@@ -23,7 +23,7 @@ const (
 )
 
 // OIDCClient is Plan's MAS authorization-code + PKCE client. Browser authorization uses the
-// public homeserver URL; token, introspection and revocation calls use MAS's pod-local address.
+// public homeserver URL; token and revocation calls use the private MAS route.
 type OIDCClient struct {
 	authorizeURL, tokenURL, revokeURL, clientID, clientSecret, redirectURI string
 	httpClient                                                             *http.Client

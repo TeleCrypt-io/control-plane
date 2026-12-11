@@ -80,7 +80,7 @@ the public client path above to it. Admin paths remain private.
 
 ## Private service endpoints
 
-Janitor requires `MAS_ADMIN_URL`. Plan requires `MAS_INTERNAL_URL` for ordinary OIDC calls.
+Janitor requires `MAS_ADMIN_URL`. Plan uses the mounted HAProxy Unix socket for Cashier and ordinary MAS token/revocation calls, and serves HTTP on its own Unix socket. Its dedicated pod has no network access.
 Both point at the Matrix host's private ingress. Plan has no administrative
 credentials. Set `modules[].module` to `tc_controller.TcController` with an empty config,
 and `max_upload_size: 128M`. Salt installs the released standalone module using its SHA-256

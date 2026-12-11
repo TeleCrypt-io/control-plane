@@ -204,24 +204,19 @@ jobs:
           plan_name=controlplane-plan-smoke
           cleanup() { docker rm -f "$plan_name" >/dev/null 2>&1 || true; }
           trap cleanup EXIT
-          docker run --detach --network host --name "$plan_name" \
+          docker run --detach --network none --tmpfs /run/plan:rw,mode=0777 --name "$plan_name" \
           --env SERVER_NAME=example.invalid --env BILLING_ENVIRONMENT=test \
-          --env MAS_INTERNAL_URL=http://127.0.0.1:8082 \
           --env MAS_OIDC_CLIENT_ID=01J00000000000000000000000 \
           --env MAS_OIDC_CLIENT_SECRET=smoke-secret \
           --env PLAN_BILLING_PORTAL_URL=https://portal.example.invalid/login \
           "$IMAGE_REF" /plan
-          wait_for_status() {
-            local url="$1" expected="$2" status
-            for _ in $(seq 1 30); do
-              status="$(curl --no-progress-meter --connect-timeout 1 --max-time 3 --output /dev/null --write-out '%{http_code}' "$url" 2>/dev/null || true)"
-              [[ "$status" == "$expected" ]] && return 0
-              sleep 1
-            done
-            return 1
-          }
-          if ! wait_for_status http://127.0.0.1:9012/health 200; then
-            docker logs "$plan_name" || true
+          healthy=false
+          for _ in $(seq 1 30); do
+            if docker exec "$plan_name" /plan healthcheck; then healthy=true; break; fi
+            sleep 1
+          done
+          if [[ "$healthy" != true ]]; then
+            docker logs "$plan_name"
             exit 1
           fi
       - uses: actions/attest@v4.2.2

@@ -19,6 +19,7 @@ import (
 // Config is Plan's browser-facing configuration. It deliberately excludes every Dodo,
 // Synapse-admin, and database setting.
 type Config struct {
+	Transport          http.RoundTripper
 	BillingEnvironment string
 	ServerName         string
 	BackendPublicURL   string
@@ -47,6 +48,9 @@ type Server struct {
 func NewServer(cfg Config, cashier CashierClient) *Server {
 	s := &Server{cfg: cfg, cashier: cashier, session: NewSession(), mux: http.NewServeMux()}
 	s.oidc = NewOIDCClient(cfg.BackendPublicURL, cfg.MASInternalURL, cfg.MASClientID, cfg.MASClientSecret, strings.TrimRight(cfg.BackendPublicURL, "/")+"/plan/callback")
+	if cfg.Transport != nil {
+		s.oidc.httpClient.Transport = cfg.Transport
+	}
 	s.mux.HandleFunc("GET /plan/overview", s.handlePlan)
 	s.mux.HandleFunc("GET /plan/assets/plan.css", s.handlePlanCSS)
 	s.mux.HandleFunc("GET /plan/assets/plan.js", s.handlePlanJS)
