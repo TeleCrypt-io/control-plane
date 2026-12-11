@@ -1,7 +1,7 @@
 # TeleCrypt.io Controlplane
 
 Public source for the Janitor and Plan services, plus the versioned Synapse policy
-wheel. The public interfaces and package metadata are defined by the source and release assets.
+module. The public interfaces and package metadata are defined by the source and release assets.
 
 The repository contains no payment credentials, billing migrations or populated runtime
 configuration. See [`LICENSE`](./LICENSE) and [`NOTICE`](./NOTICE).
@@ -9,13 +9,12 @@ configuration. See [`LICENSE`](./LICENSE) and [`NOTICE`](./NOTICE).
 ## Pricing transition boundaries
 
 Plan uses ordinary MAS OIDC and forwards the user's current MAS access token to Cashier. A
-secure HttpOnly cookie contains only the opaque MAS refresh token for at most seven days.
-Every protected request refreshes it with Plan's ordinary client credentials, obtains the
-current identity from MAS, and updates the cookie with the rotated refresh token.
-Same-origin `POST /plan/logout` revokes it before clearing the cookie. MAS outages prevent
-management actions and allow retries. Session and transient OAuth cookies use `Path=/plan`.
-OAuth callback cleanup is sent before the response body. MAS introspection and revocation use the same code in
-Stage and Production; configure the ordinary Plan client and private MAS routes in both. Plan
+Secure HttpOnly cookie carries an opaque random session ID. MAS access/refresh tokens and expiry
+stay in a small in-memory server-side store; a per-session mutex serializes refresh only near
+expiry. Origin validation precedes any POST session access, and POST handlers forward the access
+token without a Plan-state preflight. Restarting Plan ends browser sessions. Same-origin logout
+removes the local session and cookie even if MAS revocation fails. Session and transient OAuth
+cookies use `Path=/plan`. OAuth callback cleanup precedes the response body. Plan
 has no MAS-admin or Synapse-admin credential, and exposes team membership, fixed plan state and
 billing links only. Cashier independently validates the forwarded token with MAS userinfo;
 Plan cannot assert another user through an identity header. Only Janitor retains a Cashier service credential.
@@ -28,8 +27,7 @@ Deploy this image with Cashier 0.4.46 or later; the checkout contract and provid
 are documented in Cashier's README. Repeating the same pending tier resumes its committed link;
 a competing tier or manageable subscription is rejected by Cashier.
 
-Attached members have a self-service `/plan/members/leave` action. Plan verifies the caller is
-present in Cashier's membership view and reuses the member-removal command;
+Attached members have a self-service `/plan/members/leave` action. Plan forwards the user's access token with the member-removal command;
 Cashier is responsible for allowing only the caller's own membership and for enforcing that the
 billing owner cannot leave while other members remain.
 
@@ -94,8 +92,8 @@ Nothing is built on deployment VMs.
 GitHub Actions runs the Go and policy checks on pull requests and pushes to
 `main`. Pushing an annotated numeric `X.Y.Z` tag runs those checks, builds and
 publishes the control-plane image to GHCR, smoke-tests the published image,
-then creates a GitHub release containing the tested policy wheel, its standalone
-`__init__.py` runtime module and SHA-256 digest. GitHub native artifact attestations cover the image and policy assets. The workflow verifies the wheel checksum, tag object, and
+then creates a GitHub release containing only the standalone
+`__init__.py` policy module and SHA-256 digest. GitHub native artifact attestations cover the image and policy assets. The workflow verifies the wheel checksum, tag object, and
 source commit and serializes publication for each tag.
 
 The checks can also run locally with `scripts/check.sh`. Install Go 1.27.4,

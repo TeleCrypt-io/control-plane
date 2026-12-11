@@ -1,11 +1,12 @@
 package plan
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
-	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -13,28 +14,71 @@ const (
 	sessionCookieName = "tc_plan_session"
 	oauthStateCookie  = "tc_plan_oauth_state"
 	oauthPKCECookie   = "tc_plan_oauth_pkce"
-	oauthIntentCookie = "tc_plan_oauth_intent"
-	oauthIntentMaxAge = 10 * time.Minute
+	sessionLifetime   = 7 * 24 * time.Hour
 )
 
 var errUnauthorized = errors.New("unauthorized")
 
-// Session carries only MAS's opaque refresh token. MAS owns its validity and expiry;
-// the browser cookie has a seven-day maximum lifetime.
-type Session struct{}
-
-func NewSession() *Session { return &Session{} }
-
-func (s *Session) Set(w http.ResponseWriter, refreshToken string) {
-	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: refreshToken, Path: "/plan", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 60 * 60})
+type browserSession struct {
+	mu        sync.Mutex
+	tokens    OIDCTokens
+	expiresAt time.Time
+	closed    bool
 }
 
-func (s *Session) Get(r *http.Request) (string, error) {
-	cookie, err := r.Cookie(sessionCookieName)
-	if err != nil || !validOIDCField(cookie.Value, maxOIDCFieldBytes) {
-		return "", errUnauthorized
+// Session holds MAS credentials on the server. The browser receives only a random ID.
+type Session struct {
+	mu      sync.Mutex
+	entries map[string]*browserSession
+}
+
+func NewSession() *Session { return &Session{entries: make(map[string]*browserSession)} }
+
+func (s *Session) Set(w http.ResponseWriter, tokens OIDCTokens) error {
+	var random [32]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return err
 	}
-	return cookie.Value, nil
+	id := base64.RawURLEncoding.EncodeToString(random[:])
+	now := time.Now()
+	s.mu.Lock()
+	for key, entry := range s.entries {
+		if !entry.expiresAt.After(now) {
+			delete(s.entries, key)
+		}
+	}
+	s.entries[id] = &browserSession{tokens: tokens, expiresAt: now.Add(sessionLifetime)}
+	s.mu.Unlock()
+	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: id, Path: "/plan", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: int(sessionLifetime.Seconds())})
+	return nil
+}
+
+func (s *Session) Get(r *http.Request) (*browserSession, error) {
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil {
+		return nil, errUnauthorized
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.entries[cookie.Value]
+	if entry == nil {
+		return nil, errUnauthorized
+	}
+	if !entry.expiresAt.After(time.Now()) {
+		delete(s.entries, cookie.Value)
+		return nil, errUnauthorized
+	}
+	return entry, nil
+}
+
+func (s *Session) Remove(r *http.Request) {
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.entries, cookie.Value)
+	s.mu.Unlock()
 }
 
 func validSessionMXID(mxid, expectedServerName string) bool {
@@ -54,7 +98,7 @@ func validSessionMXID(mxid, expectedServerName string) bool {
 }
 
 func setOAuthCookies(w http.ResponseWriter, state, verifier string) {
-	for _, spec := range []struct{ name, value string }{{oauthStateCookie, state}, {oauthPKCECookie, verifier}, {oauthIntentCookie, fmt.Sprintf("%d", time.Now().Unix())}} {
+	for _, spec := range []struct{ name, value string }{{oauthStateCookie, state}, {oauthPKCECookie, verifier}} {
 		http.SetCookie(w, &http.Cookie{Name: spec.name, Value: spec.value, Path: "/plan", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: 600})
 	}
 }
@@ -67,24 +111,8 @@ func readOAuthCookie(r *http.Request, name string) (string, error) {
 	return c.Value, nil
 }
 
-func readOAuthIntent(r *http.Request) error {
-	value, err := readOAuthCookie(r, oauthIntentCookie)
-	if err != nil {
-		return errUnauthorized
-	}
-	createdAt, err := strconv.ParseInt(value, 10, 64)
-	if err != nil {
-		return errUnauthorized
-	}
-	age := time.Since(time.Unix(createdAt, 0))
-	if age < 0 || age > oauthIntentMaxAge {
-		return errUnauthorized
-	}
-	return nil
-}
-
 func clearOAuthCookies(w http.ResponseWriter) {
-	for _, name := range []string{oauthStateCookie, oauthPKCECookie, oauthIntentCookie} {
+	for _, name := range []string{oauthStateCookie, oauthPKCECookie} {
 		http.SetCookie(w, &http.Cookie{Name: name, Value: "", Path: "/plan", MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
 	}
 }

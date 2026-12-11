@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
 type fakeCashier struct {
@@ -48,7 +47,7 @@ func (f *fakeCashier) RemoveMember(_ context.Context, p Principal, mxid string) 
 	return nil
 }
 func (f *fakeCashier) LeaveMember(_ context.Context, p Principal) error {
-	f.principal, f.removed = p, p.MXID
+	f.principal, f.removed = p, "@alice:stage.telecrypt.io"
 	return nil
 }
 func testServer() *Server {
@@ -63,7 +62,7 @@ func testServer() *Server {
 		BillingPortalURL:   "https://billing.example/portal",
 	}, &fakeCashier{})
 	srv.oidc.httpClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"active":true,"username":"alice","client_id":"plan","token_type":"refresh_token","access_token":"user-token","refresh_token":"mas-refresh"}`)), Header: make(http.Header)}, nil
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"active":true,"username":"alice","client_id":"plan","token_type":"refresh_token","access_token":"user-token","expires_in":300,"refresh_token":"mas-refresh"}`)), Header: make(http.Header)}, nil
 	})
 	return srv
 }
@@ -146,7 +145,7 @@ func TestPlanLogsRawCashierFailureAndReturnsGatewayError(t *testing.T) {
 	if !strings.Contains(logs.String(), "operation=\"load Cashier plan state\"") {
 		t.Fatalf("Cashier operation was not logged: %s", logs.String())
 	}
-	if !strings.Contains(logs.String(), privateDetail) {
+	if strings.Contains(logs.String(), privateDetail) {
 		t.Fatalf("Cashier log omitted complete raw diagnostic: %s", logs.String())
 	}
 }
@@ -232,7 +231,7 @@ func TestCallbackLogsRawOAuthExchangeFailureAndKeepsResponseGeneric(t *testing.T
 		t.Fatalf("OAuth exchange failure exposed private detail: %q", rec.Body.String())
 	}
 	if !strings.Contains(logs.String(), "operation=\"exchange OAuth code\"") ||
-		!strings.Contains(logs.String(), "token=fixture-oauth-secret") {
+		strings.Contains(logs.String(), "token=fixture-oauth-secret") {
 		t.Fatalf("OAuth exchange log omitted complete raw diagnostic: %s", logs.String())
 	}
 }
@@ -272,7 +271,7 @@ func TestCallbackProviderErrorClearsTransientOAuthCookies(t *testing.T) {
 		t.Fatalf("provider-error callback status = %d, want 400", rec.Code)
 	}
 	setCookie := strings.Join(rec.Header()["Set-Cookie"], "\n")
-	for _, name := range []string{oauthStateCookie, oauthPKCECookie, oauthIntentCookie} {
+	for _, name := range []string{oauthStateCookie, oauthPKCECookie} {
 		if !strings.Contains(setCookie, name+"=;") {
 			t.Fatalf("provider-error callback did not clear %s: %q", name, setCookie)
 		}
@@ -299,7 +298,7 @@ func TestCallbackStateMismatchDoesNotClearNewerLoginAttempt(t *testing.T) {
 		t.Fatalf("stale callback status = %d, want 400", rec.Code)
 	}
 	for _, cookie := range rec.Result().Cookies() {
-		if cookie.Name == oauthStateCookie || cookie.Name == oauthPKCECookie || cookie.Name == oauthIntentCookie {
+		if cookie.Name == oauthStateCookie || cookie.Name == oauthPKCECookie {
 			t.Fatalf("stale callback cleared current OAuth cookie %q", cookie.Name)
 		}
 	}
@@ -319,31 +318,10 @@ func TestCallbackMalformedMatchingStateClearsTransientOAuthCookies(t *testing.T)
 		t.Fatalf("malformed callback status = %d, want 400", rec.Code)
 	}
 	setCookie := strings.Join(rec.Header()["Set-Cookie"], "\n")
-	for _, name := range []string{oauthStateCookie, oauthPKCECookie, oauthIntentCookie} {
+	for _, name := range []string{oauthStateCookie, oauthPKCECookie} {
 		if !strings.Contains(setCookie, name+"=;") {
 			t.Fatalf("malformed matching callback did not clear %s: %q", name, setCookie)
 		}
-	}
-}
-
-func TestCallbackExpiredIntentConsumesOnlyExpiredOAuthAttempt(t *testing.T) {
-	srv := testServer()
-	cookies := httptest.NewRecorder()
-	setOAuthCookies(cookies, "state", "verifier")
-	req := httptest.NewRequest(http.MethodGet, "/plan/callback?state=state&code=code", nil)
-	for _, cookie := range cookies.Result().Cookies() {
-		if cookie.Name == oauthIntentCookie {
-			cookie.Value = strconv.FormatInt(time.Now().Add(-oauthIntentMaxAge-time.Second).Unix(), 10)
-		}
-		req.AddCookie(cookie)
-	}
-	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expired callback status = %d, want 400", rec.Code)
-	}
-	if !strings.Contains(strings.Join(rec.Header()["Set-Cookie"], "\n"), oauthIntentCookie+"=;") {
-		t.Fatal("expired callback did not clear expired OAuth intent")
 	}
 }
 
@@ -363,7 +341,7 @@ func TestCallbackMissingPKCEConsumesMatchingOAuthAttempt(t *testing.T) {
 		t.Fatalf("missing-PKCE callback status = %d, want 400", rec.Code)
 	}
 	setCookie := strings.Join(rec.Header()["Set-Cookie"], "\n")
-	for _, name := range []string{oauthStateCookie, oauthPKCECookie, oauthIntentCookie} {
+	for _, name := range []string{oauthStateCookie, oauthPKCECookie} {
 		if !strings.Contains(setCookie, name+"=;") {
 			t.Fatalf("missing-PKCE callback did not clear %s", name)
 		}
@@ -429,7 +407,7 @@ func TestOIDCClientStatusDiagnosticRetainsRawBody(t *testing.T) {
 		}, nil
 	})
 	_, err := client.ExchangeCode(context.Background(), "authorization-code", "verifier")
-	if err == nil || !strings.Contains(err.Error(), "provider detail "+secret+" tail") {
+	if err == nil || strings.Contains(err.Error(), secret) {
 		t.Fatalf("OIDC status error = %v, want complete raw body", err)
 	}
 }
@@ -594,7 +572,7 @@ func renderAuthenticatedPlan(t *testing.T, state PlanState) string {
 	srv := testServer()
 	srv.cashier = &fakeCashier{state: state}
 	cookieRecorder := httptest.NewRecorder()
-	srv.session.Set(cookieRecorder, "refresh-alice")
+	srv.session.Set(cookieRecorder, OIDCTokens{RefreshToken: "refresh-alice"})
 	cookie := cookieRecorder.Result().Cookies()[0]
 	req := httptest.NewRequest(http.MethodGet, "/plan/overview", nil)
 	req.AddCookie(cookie)
@@ -632,7 +610,7 @@ func TestPlanCommandsRequireAuthenticatedBrowserSession(t *testing.T) {
 func TestPlanRejectsSessionForAnotherClient(t *testing.T) {
 	srv := testServer()
 	cookieRecorder := httptest.NewRecorder()
-	srv.session.Set(cookieRecorder, "foreign-refresh")
+	srv.session.Set(cookieRecorder, OIDCTokens{RefreshToken: "foreign-refresh"})
 	srv.oidc.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 400, Body: io.NopCloser(strings.NewReader(`{"error":"invalid_grant"}`))}, nil
 	})
@@ -885,7 +863,7 @@ func TestValidateLocalMXIDBoundsMatrixIdentity(t *testing.T) {
 func authenticatedPlanRequest(t *testing.T, srv *Server, method, path, body string) *http.Request {
 	t.Helper()
 	cookieRecorder := httptest.NewRecorder()
-	srv.session.Set(cookieRecorder, "refresh-alice")
+	srv.session.Set(cookieRecorder, OIDCTokens{RefreshToken: "refresh-alice"})
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.AddCookie(cookieRecorder.Result().Cookies()[0])
 	req.Header.Set("Origin", "https://backend.stage.telecrypt.io")

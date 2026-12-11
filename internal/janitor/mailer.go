@@ -9,6 +9,7 @@ import (
 	"net/smtp"
 	"strings"
 	"sync"
+	"time"
 )
 
 // SMTPMailer sends the operator report as plain text over a TLS-required SMTP connection.
@@ -31,10 +32,17 @@ func (m *SMTPMailer) Send(ctx context.Context, to, subject, body string) (result
 		return err
 	}
 	addr := net.JoinHostPort(m.Host, m.Port)
-	dialer := &net.Dialer{}
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("smtp dial %s: %w", addr, err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
+		deadline = contextDeadline
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		return errors.Join(err, conn.Close())
 	}
 	managedConn := &smtpConnection{Conn: conn}
 	finishContextClose := startSMTPContextClose(ctx, managedConn)

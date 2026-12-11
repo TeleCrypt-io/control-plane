@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from synapse.api.errors import Codes, SynapseError
+from synapse.util.async_helpers import Linearizer
 from synapse.module_api import ModuleApi, NOT_SPAM, make_deferred_yieldable
 from twisted.internet import threads
 from synapse.http.server import DirectServeJsonResource
@@ -22,7 +23,14 @@ from synapse.http.server import DirectServeJsonResource
 logger = logging.getLogger(__name__)
 
 PAID = "paid"
-MAX_MEDIA_BYTES = 128 * 1024**2
+# MatrixRTC uses state membership plus these SDK timeline signals.
+PERMITTED_TIMELINE_EVENTS = frozenset((
+    "m.room.encrypted", "m.room.redaction",
+    "io.element.call.encryption_keys",
+    "org.matrix.msc4075.call.notify",
+    "org.matrix.msc4075.rtc.notification",
+    "org.matrix.msc4310.rtc.decline",
+))
 VAULT_TYPE = "org.matrix.msc3088.purpose"
 VAULT_STATE_KEY = "org.matrix.msc3089.data_tree"
 VAULT_ENABLED = "org.matrix.msc3088.enabled"
@@ -98,8 +106,6 @@ class TcController:
         return getattr(info, "user_type", None)
 
     async def is_user_allowed_to_upload_media_of_size(self, user_id: str, size: int) -> bool:
-        if type(size) is not int or size < 0 or size > MAX_MEDIA_BYTES:
-            return False
         return await self._get_user_type(user_id) == PAID
 
     async def user_may_create_room(self, user_id: str, room_config: dict[str, Any]) -> Any:
@@ -110,7 +116,9 @@ class TcController:
             if await self._get_user_type(user_id) != PAID:
                 return Codes.FORBIDDEN, {"error": _STORAGE_DENIAL_MESSAGE}
         if not any(
-            _event_type(event) == "m.room.encryption" and _event_state_key(event) == ""
+            _event_type(event) == "m.room.encryption"
+            and _event_state_key(event) in (None, "")
+            and _event_content(event).get("algorithm") == "m.megolm.v1.aes-sha2"
             for event in initial_state
         ):
             return Codes.FORBIDDEN, {"error": _DENIAL_MESSAGE}
@@ -122,7 +130,10 @@ class TcController:
         return True, None
 
     async def check_event_for_spam(self, event: Any) -> Any:
-        if _event_type(event) in ("m.room.message", "m.sticker") and not event.is_state():
+        event_type = _event_type(event)
+        if event_type in ("m.room.message", "m.sticker") or (
+            not event.is_state() and event_type not in PERMITTED_TIMELINE_EVENTS
+        ):
             return Codes.FORBIDDEN, {"error": _DENIAL_MESSAGE}
         return NOT_SPAM
 
@@ -168,6 +179,7 @@ class OwnerMediaResource(DirectServeJsonResource):
     def __init__(self, controller: TcController) -> None:
         super().__init__(clock=controller._clock)
         self._controller = controller
+        self._media_locks = Linearizer(name="owner_media", clock=controller._clock)
 
     async def _async_render_DELETE(self, request: Any) -> tuple[int, dict]:
         controller = self._controller
@@ -175,10 +187,15 @@ class OwnerMediaResource(DirectServeJsonResource):
         media_id = request.path.decode("ascii", errors="replace").removeprefix(OWNER_MEDIA_PATH + "/")
         if not _local_media_id(media_id):
             raise SynapseError(404, "Media not found", Codes.NOT_FOUND)
-        media = await controller._store.get_local_media(media_id)
-        if media is None or media.url_cache:
-            raise SynapseError(404, "Media not found", Codes.NOT_FOUND)
-        if media.user_id != requester.user.to_string():
-            raise SynapseError(403, "Media belongs to another user", Codes.FORBIDDEN)
-        await controller._delete_media(media_id)
+        async with self._media_locks.queue(media_id):
+            media = await controller._store.get_local_media(media_id)
+            if media is None or media.url_cache:
+                raise SynapseError(404, "Media not found", Codes.NOT_FOUND)
+            if media.user_id != requester.user.to_string():
+                raise SynapseError(403, "Media belongs to another user", Codes.FORBIDDEN)
+            try:
+                await controller._delete_media(media_id)
+            except Exception:
+                logger.error("tc_controller: owner media deletion failed; retry required")
+                raise SynapseError(503, "Media deletion failed; retry", Codes.UNKNOWN) from None
         return 200, {}

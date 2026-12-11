@@ -25,13 +25,13 @@ const (
 // OIDCClient is Plan's MAS authorization-code + PKCE client. Browser authorization uses the
 // public homeserver URL; token, introspection and revocation calls use MAS's pod-local address.
 type OIDCClient struct {
-	authorizeURL, tokenURL, introspectionURL, revokeURL, clientID, clientSecret, redirectURI string
-	httpClient                                                                               *http.Client
+	authorizeURL, tokenURL, revokeURL, clientID, clientSecret, redirectURI string
+	httpClient                                                             *http.Client
 }
 
 func NewOIDCClient(backendPublicURL, masInternalURL, clientID, clientSecret, redirectURI string) *OIDCClient {
 	backendPublicURL, masInternalURL = strings.TrimRight(backendPublicURL, "/"), strings.TrimRight(masInternalURL, "/")
-	return &OIDCClient{authorizeURL: backendPublicURL + "/authorize", tokenURL: masInternalURL + "/oauth2/token", introspectionURL: masInternalURL + "/oauth2/introspect", revokeURL: masInternalURL + "/oauth2/revoke", clientID: clientID, clientSecret: clientSecret, redirectURI: redirectURI, httpClient: &http.Client{Timeout: 10 * time.Second, Transport: noProxyTransport(), CheckRedirect: rejectRedirects}}
+	return &OIDCClient{authorizeURL: backendPublicURL + "/authorize", tokenURL: masInternalURL + "/oauth2/token", revokeURL: masInternalURL + "/oauth2/revoke", clientID: clientID, clientSecret: clientSecret, redirectURI: redirectURI, httpClient: &http.Client{Timeout: 10 * time.Second, Transport: noProxyTransport(), CheckRedirect: rejectRedirects}}
 }
 
 func NewPKCEPair() (string, string, error) {
@@ -49,76 +49,46 @@ func (c *OIDCClient) AuthorizeURL(state, challenge string) string {
 	return c.authorizeURL + "?" + v.Encode()
 }
 
-func (c *OIDCClient) ExchangeCode(ctx context.Context, code, verifier string) (refreshToken string, resultErr error) {
+type OIDCTokens struct {
+	AccessToken  string    `json:"access_token"`
+	RefreshToken string    `json:"refresh_token"`
+	ExpiresIn    int       `json:"expires_in"`
+	ExpiresAt    time.Time `json:"-"`
+}
+
+func (c *OIDCClient) ExchangeCode(ctx context.Context, code, verifier string) (OIDCTokens, error) {
 	if !validOIDCField(code, maxOIDCFieldBytes) || !validOIDCField(verifier, maxOIDCFieldBytes) {
-		return "", fmt.Errorf("token exchange: invalid code or verifier")
+		return OIDCTokens{}, errors.New("token exchange: invalid code or verifier")
 	}
-	form := url.Values{"grant_type": {"authorization_code"}, "code": {code}, "redirect_uri": {c.redirectURI}, "code_verifier": {verifier}}
+	return c.requestTokens(ctx, url.Values{"grant_type": {"authorization_code"}, "code": {code}, "redirect_uri": {c.redirectURI}, "code_verifier": {verifier}})
+}
+
+func (c *OIDCClient) requestTokens(ctx context.Context, form url.Values) (tokens OIDCTokens, resultErr error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", err
+		return tokens, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.SetBasicAuth(c.clientID, c.clientSecret)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", httpdiag.WrapCause("token exchange", err)
+		return tokens, httpdiag.WrapCause("MAS token request", err)
+	}
+	defer func() { resultErr = errors.Join(resultErr, resp.Body.Close()) }()
+	if resp.StatusCode == 400 || resp.StatusCode == 401 {
+		return tokens, errUnauthorized
 	}
 	if resp.StatusCode != http.StatusOK {
-		body, readErr, closeErr := httpdiag.ReadAndClose(resp.Body)
-		return "", httpdiag.NewResponseError("token exchange", resp.StatusCode, body, readErr, closeErr)
+		return tokens, fmt.Errorf("MAS token request returned %d", resp.StatusCode)
 	}
-	defer func() {
-		if closeErr := resp.Body.Close(); closeErr != nil {
-			resultErr = errors.Join(resultErr, httpdiag.WrapCause("token exchange response body close", closeErr))
-		}
-	}()
-	var out struct {
-		RefreshToken string `json:"refresh_token"`
+	if err := jsonbody.Decode(resp.Body, &tokens); err != nil {
+		return tokens, err
 	}
-	if err := jsonbody.Decode(resp.Body, &out); err != nil {
-		return "", fmt.Errorf("token exchange response: %w", err)
+	if !validOIDCField(tokens.AccessToken, maxOIDCFieldBytes) || !validOIDCField(tokens.RefreshToken, maxOIDCFieldBytes) || tokens.ExpiresIn <= 0 {
+		return tokens, errors.New("invalid MAS token response")
 	}
-	if !validOIDCField(out.RefreshToken, maxOIDCFieldBytes) {
-		return "", fmt.Errorf("token exchange: empty refresh_token")
-	}
-	return out.RefreshToken, nil
-}
-
-func (c *OIDCClient) Username(ctx context.Context, token string) (username string, resultErr error) {
-	req, err := c.tokenRequest(ctx, c.introspectionURL, token)
-	if err != nil {
-		return "", err
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", httpdiag.WrapCause("token introspection", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		body, readErr, closeErr := httpdiag.ReadAndClose(resp.Body)
-		return "", httpdiag.NewResponseError("token introspection", resp.StatusCode, body, readErr, closeErr)
-	}
-	defer func() {
-		if closeErr := resp.Body.Close(); closeErr != nil {
-			resultErr = errors.Join(resultErr, httpdiag.WrapCause("token introspection response body close", closeErr))
-		}
-	}()
-	var out struct {
-		Username  string `json:"username"`
-		Active    bool   `json:"active"`
-		ClientID  string `json:"client_id"`
-		TokenType string `json:"token_type"`
-	}
-	if err := jsonbody.Decode(resp.Body, &out); err != nil {
-		return "", fmt.Errorf("token introspection response: %w", err)
-	}
-	if !out.Active || out.ClientID != c.clientID || out.TokenType != "refresh_token" {
-		return "", errUnauthorized
-	}
-	if !validOIDCField(out.Username, maxOIDCUsernameBytes) {
-		return "", fmt.Errorf("token introspection: empty username")
-	}
-	return out.Username, nil
+	tokens.ExpiresAt = time.Now().Add(time.Duration(tokens.ExpiresIn) * time.Second)
+	return tokens, nil
 }
 
 func validOIDCField(value string, maxBytes int) bool {
@@ -165,35 +135,7 @@ func (c *OIDCClient) Revoke(ctx context.Context, token string) error {
 	return errors.Join(readErr, closeErr)
 }
 
-// Refresh obtains a current MAS access token and persists the rotated refresh token in Plan's cookie.
-func (c *OIDCClient) Refresh(ctx context.Context, refresh string) (access, rotated string, err error) {
-	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.tokenURL, strings.NewReader(form.Encode()))
-	if err != nil {
-		return "", "", err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.SetBasicAuth(c.clientID, c.clientSecret)
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == 400 || resp.StatusCode == 401 {
-		return "", "", errUnauthorized
-	}
-	if resp.StatusCode != 200 {
-		return "", "", fmt.Errorf("MAS refresh returned %d", resp.StatusCode)
-	}
-	var out struct {
-		Access  string `json:"access_token"`
-		Refresh string `json:"refresh_token"`
-	}
-	if err = jsonbody.Decode(resp.Body, &out); err != nil {
-		return "", "", err
-	}
-	if !validOIDCField(out.Access, maxOIDCFieldBytes) || !validOIDCField(out.Refresh, maxOIDCFieldBytes) {
-		return "", "", fmt.Errorf("invalid MAS refresh response")
-	}
-	return out.Access, out.Refresh, nil
+// Refresh is serialized by the caller's server-side session mutex.
+func (c *OIDCClient) Refresh(ctx context.Context, refresh string) (OIDCTokens, error) {
+	return c.requestTokens(ctx, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}})
 }

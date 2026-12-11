@@ -23,7 +23,7 @@ func TestCashierClientRetainsCompleteErrorResponse(t *testing.T) {
 		http:         server.Client(),
 	}
 	_, err := client.LifecycleActions(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "full diagnostic text") || !strings.Contains(err.Error(), "SQLSTATE 42P08") {
+	if err == nil || strings.Contains(err.Error(), response) || !strings.Contains(err.Error(), "503") {
 		t.Fatalf("error = %v, want complete response body %q", err, response)
 	}
 }

@@ -1,29 +1,28 @@
-// Package httpdiag keeps complete upstream HTTP response diagnostics for internal callers.
+// Package httpdiag keeps bounded upstream HTTP diagnostics without logging payloads for internal callers.
 package httpdiag
 
 import (
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
 	"strings"
 )
 
-// ReadBody reads the complete body. A partial body is retained when the reader fails, and the
+// ReadBody reads at most one MiB. A partial body is retained when the reader fails, and the
 // read cause is returned separately.
 func ReadBody(body io.Reader) (string, error) {
-	data, err := io.ReadAll(body)
+	data, err := io.ReadAll(io.LimitReader(body, 1<<20))
 	return string(data), err
 }
 
-// ReadAndCloseBytes reads the complete body and always attempts to close it.
+// ReadAndCloseBytes reads at most one MiB and always attempts to close it.
 func ReadAndCloseBytes(body io.ReadCloser) (data []byte, readErr, closeErr error) {
-	data, readErr = io.ReadAll(body)
+	data, readErr = io.ReadAll(io.LimitReader(body, 1<<20))
 	closeErr = body.Close()
 	return data, readErr, closeErr
 }
 
-// ReadAndClose reads the complete body and always attempts to close it.
+// ReadAndClose reads at most one MiB and always attempts to close it.
 func ReadAndClose(body io.ReadCloser) (text string, readErr, closeErr error) {
 	data, readErr, closeErr := ReadAndCloseBytes(body)
 	return string(data), readErr, closeErr
@@ -32,7 +31,7 @@ func ReadAndClose(body io.ReadCloser) (text string, readErr, closeErr error) {
 // DrainAndClose is for successful or otherwise irrelevant response bodies whose contents are not
 // diagnostics. The body is consumed so the HTTP transport can reuse the connection.
 func DrainAndClose(body io.ReadCloser) (readErr, closeErr error) {
-	_, readErr = io.Copy(io.Discard, body)
+	_, readErr = io.Copy(io.Discard, io.LimitReader(body, 1<<20))
 	closeErr = body.Close()
 	return readErr, closeErr
 }
@@ -60,7 +59,7 @@ func (e *causeError) Error() string {
 
 func (e *causeError) Unwrap() error { return e.cause }
 
-// ResponseError retains the complete upstream response body and body read/close errors.
+// ResponseError keeps bounded response data and errors; Error never includes payloads.
 type ResponseError struct {
 	Operation  string
 	StatusCode int
@@ -70,7 +69,7 @@ type ResponseError struct {
 	closeErr error
 }
 
-// NewResponseError constructs a diagnostic without imposing a body-size limit.
+// NewResponseError constructs a diagnostic from an already bounded response.
 func NewResponseError(operation string, statusCode int, body string, readErr, closeErr error) error {
 	return &ResponseError{
 		Operation:  operation,
@@ -83,9 +82,7 @@ func NewResponseError(operation string, statusCode int, body string, readErr, cl
 
 func (e *ResponseError) Error() string {
 	parts := []string{e.Operation, fmt.Sprintf("status %d", e.StatusCode)}
-	if e.Body != "" {
-		parts = append(parts, "body="+strconv.Quote(e.Body))
-	}
+
 	if e.readErr != nil {
 		parts = append(parts, "read response body: "+e.readErr.Error())
 	}

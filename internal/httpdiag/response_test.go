@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestReadAndClosePreservesCompleteRawResponseBody(t *testing.T) {
+func TestResponseErrorsDoNotLogBody(t *testing.T) {
 	body := `{"password":"fixture-password","access_token":"fixture-access-token"}` + strings.Repeat("x", 300<<10)
 	got, readErr, closeErr := ReadAndClose(io.NopCloser(strings.NewReader(body)))
 	if readErr != nil || closeErr != nil {
@@ -21,7 +21,14 @@ func TestReadAndClosePreservesCompleteRawResponseBody(t *testing.T) {
 	if !ok {
 		t.Fatalf("NewResponseError returned %T, want *ResponseError", err)
 	}
-	if diagnostic.Body != body || !strings.Contains(err.Error(), "fixture-access-token") {
+	if diagnostic.Body != body || strings.Contains(err.Error(), "fixture-access-token") {
 		t.Fatal("response error did not retain complete raw body content")
+	}
+}
+
+func TestReadBodyIsBounded(t *testing.T) {
+	body, err := ReadBody(strings.NewReader(strings.Repeat("x", 2<<20)))
+	if err != nil || len(body) != 1<<20 {
+		t.Fatal("response read is not bounded")
 	}
 }

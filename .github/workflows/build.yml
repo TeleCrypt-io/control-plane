@@ -235,10 +235,10 @@ jobs:
           (cd dist/tc-controller && sha256sum __init__.py > __init__.py.sha256)
       - uses: actions/attest@v4.2.2
         with:
-          subject-path: dist/tc-controller/*
+          subject-path: dist/tc-controller/__init__.py*
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$RELEASE_TAG" dist/tc-controller/* \
+          gh release create "$RELEASE_TAG" dist/tc-controller/__init__.py dist/tc-controller/__init__.py.sha256 \
             --verify-tag --generate-notes

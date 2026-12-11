@@ -110,3 +110,15 @@ func TestAlreadyAbsentMASAccountIsTerminal(t *testing.T) {
 		}
 	}
 }
+
+func TestForeignAndMalformedMXIDsNeverDeactivateMASUser(t *testing.T) {
+	for _, mxid := range []string{"@expired:other", "expired:test", "@@expired:test", "@expired:test:other", "@:test", "@expired:test/"} {
+		t.Run(mxid, func(t *testing.T) {
+			mas := &fakeMAS{users: []masadmin.User{{ID: "id", Username: "expired"}}}
+			sweeper := NewLifecycleSweeper(mas, &fakeCashier{}, &fakeMailer{}, Config{ServerName: "test"})
+			if err := sweeper.finishExternalRemoval(t.Context(), mxid, map[string]masadmin.User{"expired": mas.users[0]}); err == nil || mas.calls != 0 {
+				t.Fatal("invalid identity reached MAS deactivation")
+			}
+		})
+	}
+}

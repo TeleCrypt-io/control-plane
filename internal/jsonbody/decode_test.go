@@ -37,7 +37,7 @@ func TestDecodeErrorRetainsCompleteRawInput(t *testing.T) {
 	if !errors.As(err, &decodeErr) {
 		t.Fatalf("Decode() error = %T, want *DecodeError", err)
 	}
-	if decodeErr.Body != body || !strings.Contains(err.Error(), "fixture-token-value") {
+	if decodeErr.Body != body || strings.Contains(err.Error(), "fixture-token-value") {
 		t.Fatalf("DecodeError body = %q, want complete raw input %q", decodeErr.Body, body)
 	}
 }
@@ -58,7 +58,7 @@ func TestDecodeErrorPreservesReadFailureAndPartialBody(t *testing.T) {
 	if decodeErr.Body != partialBody {
 		t.Fatalf("DecodeError body = %q, want complete partial input %q", decodeErr.Body, partialBody)
 	}
-	if !strings.Contains(err.Error(), "response read failed") {
+	if strings.Contains(err.Error(), "partial-token-value") {
 		t.Fatalf("Decode() error = %v, want read detail", err)
 	}
 }
@@ -81,12 +81,19 @@ func (r *errorReader) Read(p []byte) (int, error) {
 }
 
 func TestDecodeReadsCompleteBody(t *testing.T) {
-	value := strings.Repeat("x", 1<<20)
+	value := strings.Repeat("x", 512<<10)
 	var got map[string]string
 	if err := Decode(strings.NewReader(`{"token":"`+value+`"}`), &got); err != nil {
 		t.Fatalf("Decode complete body: %v", err)
 	}
 	if got["token"] != value {
 		t.Fatalf("decoded value length = %d, want %d", len(got["token"]), len(value))
+	}
+}
+
+func TestDecodeRejectsOversizedResponse(t *testing.T) {
+	var got any
+	if Decode(strings.NewReader(strings.Repeat("x", (1<<20)+1)), &got) == nil {
+		t.Fatal("oversized response accepted")
 	}
 }

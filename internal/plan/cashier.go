@@ -13,7 +13,6 @@ import (
 type Principal struct {
 	MXID        string
 	AccessToken string
-	State       *PlanState
 }
 
 // Plan is the billing-safe subset of a user's plan shown to its administrator. Provider

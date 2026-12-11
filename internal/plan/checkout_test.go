@@ -31,7 +31,7 @@ func TestCheckoutAuthenticatesBuyerAndRequiresSameOrigin(t *testing.T) {
 			req.Header.Set("Origin", tc.origin)
 			if tc.login {
 				session := httptest.NewRecorder()
-				server.session.Set(session, "refresh")
+				server.session.Set(session, OIDCTokens{RefreshToken: "refresh"})
 				for _, c := range session.Result().Cookies() {
 					if c.Name == sessionCookieName {
 						req.AddCookie(c)
@@ -43,7 +43,7 @@ func TestCheckoutAuthenticatesBuyerAndRequiresSameOrigin(t *testing.T) {
 			if rec.Code != tc.status || cashier.checkoutCalls != tc.calls {
 				t.Fatalf("status=%d calls=%d", rec.Code, cashier.checkoutCalls)
 			}
-			if tc.calls > 0 && (cashier.principal.MXID != "@alice:stage.telecrypt.io" || cashier.checkout.Tier != "team" || !strings.Contains(rec.Body.String(), "payment_link")) {
+			if tc.calls > 0 && (cashier.principal.AccessToken != "user-token" || cashier.checkout.Tier != "team" || !strings.Contains(rec.Body.String(), "payment_link")) {
 				t.Fatal("buyer or checkout response mismatch")
 			}
 		})
@@ -77,14 +77,14 @@ func TestBrowserScopesCookiesAndClearsSession(t *testing.T) {
 	jar, _ := cookiejar.New(nil)
 	origin, _ := url.Parse("https://backend.stage.telecrypt.io/plan/callback")
 	rec := httptest.NewRecorder()
-	server.session.Set(rec, "new-refresh")
+	server.session.Set(rec, OIDCTokens{RefreshToken: "new-refresh"})
 	setOAuthCookies(rec, "state", "verifier")
 	jar.SetCookies(origin, rec.Result().Cookies())
 	for _, path := range []string{"/plan", "/plan/callback", "/plan/overview", "/plan/checkout", "/plan/logout", "/_matrix/client/v3/sync", "/auth/oauth2/token", "/register", "/health", "/planner"} {
 		u, _ := url.Parse("https://backend.stage.telecrypt.io" + path)
 		cookies := jar.Cookies(u)
 		if strings.HasPrefix(path, "/plan/") || path == "/plan" {
-			if len(cookies) != 4 {
+			if len(cookies) != 3 {
 				t.Fatalf("%s cookies=%d", path, len(cookies))
 			}
 		} else if len(cookies) != 0 {
@@ -123,7 +123,7 @@ func TestMutationJSONLimit(t *testing.T) {
 				req := httptest.NewRequest("POST", route, strings.NewReader(body))
 				req.Header.Set("Origin", "https://backend.stage.telecrypt.io")
 				session := httptest.NewRecorder()
-				server.session.Set(session, "refresh")
+				server.session.Set(session, OIDCTokens{RefreshToken: "refresh"})
 				for _, cookie := range session.Result().Cookies() {
 					req.AddCookie(cookie)
 				}

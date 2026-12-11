@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/TeleCrypt-io/controlplane/internal/config"
 	"github.com/TeleCrypt-io/controlplane/internal/janitor"
@@ -30,7 +31,8 @@ func run() error {
 
 	signalCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	ctx := signalCtx
+	ctx, cancel := context.WithTimeout(signalCtx, 10*time.Minute)
+	defer cancel()
 
 	sweeper := build(cfg)
 

@@ -92,12 +92,11 @@ func (s *Sweeper) finishExternalRemoval(ctx context.Context, mxid string, users 
 	if !ok {
 		return errors.New("MAS client does not support account deactivation")
 	}
-	localpart := strings.TrimPrefix(mxid, "@")
-	parts := strings.SplitN(localpart, ":", 2)
-	if len(parts) != 2 {
-		return fmt.Errorf("janitor: invalid lifecycle MXID %q", mxid)
+	localpart, domain, ok := strings.Cut(strings.TrimPrefix(mxid, "@"), ":")
+	if !strings.HasPrefix(mxid, "@") || !ok || domain != s.cfg.ServerName || !masadmin.ValidMXID(localpart, s.cfg.ServerName) {
+		return errors.New("janitor: invalid local lifecycle MXID")
 	}
-	user, ok := users[parts[0]]
+	user, ok := users[localpart]
 	if !ok {
 		slog.Info("janitor: MAS account already absent; removal is terminal", "mxid", mxid)
 		return nil

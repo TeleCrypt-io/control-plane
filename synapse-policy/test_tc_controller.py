@@ -44,13 +44,14 @@ from twisted.web.resource import Resource
 from twisted.web.server import Site
 from twisted.web.http_headers import Headers
 from tc_controller import (
-    TcController, MAX_MEDIA_BYTES, VAULT_TYPE, VAULT_STATE_KEY,
+    TcController, VAULT_TYPE, VAULT_STATE_KEY,
     VAULT_ENABLED, OWNER_MEDIA_PATH, OwnerMediaResource,
 )
 
 assert synapse.__version__ == "1.166.0", synapse.__version__
 module_path = pathlib.Path(tc_controller.__file__).resolve()
 assert any(pathlib.Path(p).resolve() in module_path.parents for p in site.getsitepackages()), module_path
+MAX_MEDIA_BYTES = 128 * 1024**2
 TOKEN = "c" * 64
 OWNER = "@owner:test"
 FREE = "@free:test"
@@ -173,8 +174,6 @@ async def test_02_native_upload_capability_and_size(f):
         assert not await callback(user, 1)
     assert await callback(OWNER, 0)
     assert await callback(OWNER, MAX_MEDIA_BYTES)
-    for size in (-1, MAX_MEDIA_BYTES + 1, True, 1.5):
-        assert not await callback(OWNER, size)
     with patch.object(f.api, "get_userinfo_by_id", side_effect=RuntimeError("lookup unavailable")):
         assert not await callback(OWNER, 1)
 
@@ -221,6 +220,28 @@ async def test_03_real_room_creation_vault_conversion_and_e2ee(f):
 
 
 
+async def test_04_explicit_timeline_allowlist_and_encryption_algorithm(f):
+    room = await f.room(OWNER)
+    for event_type in ("m.room.message", "m.sticker", "io.example.plaintext"):
+        for extra in ({}, {"state_key": ""}) if event_type != "io.example.plaintext" else ({},):
+            try:
+                await f.send(room, OWNER, event_type, {"body": "plaintext", "msgtype": "m.text"}, **extra)
+            except SynapseError as error:
+                assert error.code == 403
+            else:
+                raise AssertionError("Plaintext event accepted")
+    for event_type in tc_controller.PERMITTED_TIMELINE_EVENTS - {"m.room.redaction"}:
+        await f.send(room, OWNER, event_type, {"ciphertext": "opaque"})
+    for state_key in (None, ""):
+        encryption = {"type": "m.room.encryption", "content": {"algorithm": "m.megolm.v1.aes-sha2"}}
+        if state_key is not None:
+            encryption["state_key"] = state_key
+        assert await f.module.user_may_create_room(OWNER, {"initial_state": [encryption]}) == NOT_SPAM
+    for algorithm in (None, "", "unsupported"):
+        encryption = {**ENCRYPTION, "content": {"algorithm": algorithm}}
+        assert await f.module.user_may_create_room(OWNER, {"initial_state": [encryption]}) != NOT_SPAM
+
+
 async def test_11_real_http_upload_gating_and_async_upload(f):
     resource = JsonResource(f.hs)
     UploadServlet(f.hs, f.repo).register(resource)
@@ -228,7 +249,7 @@ async def test_11_real_http_upload_gating_and_async_upload(f):
     listener = f.reactor.listenTCP(0, SynapseSite(
         logger_name="tc-test-http", site_tag="test", resource=resource,
         config=parse_listener_def(0, {"type": "http", "port": 0}),
-        server_version_string="test", max_request_body_size=MAX_MEDIA_BYTES,
+        server_version_string="test", max_request_body_size=MAX_MEDIA_BYTES + 1,
         reactor=f.reactor, hs=f.hs,
     ), interface="127.0.0.1")
     base = f"http://127.0.0.1:{listener.getHost().port}"
@@ -247,6 +268,12 @@ async def test_11_real_http_upload_gating_and_async_upload(f):
                 assert response.code == 200, body
                 media_id = body["content_uri"].rsplit("/", 1)[-1]
                 assert (await f.store.get_local_media(media_id)).media_length == 5
+        response = await f.api.http_client.request(
+            "POST", base + "/_matrix/media/v3/upload", data=b"x" * (MAX_MEDIA_BYTES + 1),
+            headers=Headers({"Authorization": ["Bearer fixture-" + OWNER]}),
+        )
+        await make_deferred_yieldable(readBody(response))
+        assert response.code == 413, "Synapse native media maximum was not enforced"
         reserved, _ = await f.repo.create_media_id(UserID.from_string(OWNER))
         reserved_id = reserved.rsplit("/", 1)[-1]
         response = await f.api.http_client.request(

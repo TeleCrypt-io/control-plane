@@ -9,7 +9,8 @@ from synapse.config.server import parse_listener_def
 from synapse.module_api import make_deferred_yieldable
 from twisted.web.client import readBody
 from twisted.web.http_headers import Headers
-from tc_controller import MAX_MEDIA_BYTES, OWNER_MEDIA_PATH, OwnerMediaResource
+from tc_controller import OWNER_MEDIA_PATH, OwnerMediaResource
+MAX_MEDIA_BYTES = 128 * 1024**2
 OWNER = "@owner:test"
 OTHER = "@other:test"
 
