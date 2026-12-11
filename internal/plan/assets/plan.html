@@ -114,7 +114,7 @@
             <h2 id="plan-setup-title">Choose your plan</h2>
             <p>Select a fixed plan, then attach the Matrix accounts you want covered.</p>
             <div class="actions billing-links">
-              {{if .IsBillingOwner}}
+              {{if .CheckoutPlans}}
               {{template "checkout" .}}
               {{end}}
             </div>
