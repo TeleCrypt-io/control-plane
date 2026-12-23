@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/TeleCrypt-io/controlplane/internal/httpdiag"
@@ -46,8 +47,24 @@ func NewCashierClient(serviceToken string) *CashierClient {
 
 func (c *CashierClient) LifecycleActions(ctx context.Context) ([]LifecycleAction, error) {
 	var actions []LifecycleAction
-	err := c.do(ctx, "/actions", &actions)
-	return actions, err
+	after := ""
+	for {
+		var page struct {
+			Actions   []LifecycleAction `json:"actions"`
+			NextAfter string            `json:"next_after"`
+		}
+		if err := c.do(ctx, "/actions?limit=100&after="+url.QueryEscape(after), &page); err != nil {
+			return nil, err
+		}
+		actions = append(actions, page.Actions...)
+		if page.NextAfter == "" {
+			return actions, nil
+		}
+		if page.NextAfter <= after {
+			return nil, errors.New("Cashier removal cursor did not advance")
+		}
+		after = page.NextAfter
+	}
 }
 
 func (c *CashierClient) do(ctx context.Context, path string, output any) error {

@@ -142,7 +142,7 @@ func TestSignedInVisitorWithoutPlanGetsCheckoutForm(t *testing.T) {
 	req := authenticatedPlanRequest(t, server, http.MethodGet, "/plan/overview", "")
 	rec := httptest.NewRecorder()
 	server.ServeHTTP(rec, req)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<form data-checkout>") || !strings.Contains(rec.Body.String(), `value="team"`) {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `<form method="post" action="/plan/checkout" data-checkout>`) || !strings.Contains(rec.Body.String(), `value="team"`) {
 		t.Fatal("visitor without a plan cannot choose checkout")
 	}
 }

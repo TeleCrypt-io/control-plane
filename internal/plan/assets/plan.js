@@ -2,7 +2,11 @@
 function reportFailure(action) {
   return async (...args) => {
     try { await action(...args); }
-    catch (error) { alert(error.message); }
+    catch (error) {
+      const refresh = error.refreshState !== false;
+      alert(error.message + (refresh ? " The result may be incomplete; refreshing your current plan." : ""));
+      if (refresh) location.reload();
+    }
   };
 }
 
@@ -33,7 +37,7 @@ async function reportMemberResponse(response) {
     return;
   }
   alert(await response.text());
-  if (response.headers.get("X-TeleCrypt-Membership-Changed") === "true") location.reload();
+  if (response.status >= 500 || response.headers.get("X-TeleCrypt-Membership-Changed") === "true") location.reload();
 }
 
 document.querySelector("#add-member")?.addEventListener("submit", reportFailure(addMember));
@@ -54,7 +58,11 @@ document.querySelectorAll("[data-checkout]").forEach((form) => {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ tier: form.tier.value, email: form.email.value.trim(), country: form.country.value.toUpperCase() }),
    });
-   if (!response.ok) throw new Error(await response.text());
+   if (!response.ok) {
+    const error = new Error(await response.text());
+    error.refreshState = response.status >= 500;
+    throw error;
+   }
    const result = await response.json();
    location.assign(result.payment_link);
   } finally { button.disabled = false; }

@@ -60,35 +60,26 @@ func canonicalTestULID(value string) string {
 	return testULID(value)
 }
 
-func TestDescribeErrorDrainsAndRetainsCompleteRawUpstreamBody(t *testing.T) {
-	secret := "client_secret=mas-client-secret"
-	body := append([]byte("prefix "+secret+" "), bytes.Repeat([]byte("x"), 256<<10)...)
-	body = append(body, []byte(" tail")...)
-	resp := &http.Response{StatusCode: http.StatusBadGateway, Body: &countingBody{reader: bytes.NewReader(body)}}
-
-	got, err := describeError(resp)
-	if err != nil {
-		t.Fatalf("describeError: %v", err)
+func TestResponseErrorKeepsBoundedPayloadPrivate(t *testing.T) {
+	secret := "client_secret=private"
+	body := []byte(secret + strings.Repeat("x", 2<<20))
+	resp := &http.Response{StatusCode: 502, Body: &countingBody{reader: bytes.NewReader(body)}}
+	err := responseError("MAS test", resp)
+	if err == nil || strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "502") {
+		t.Fatal(err)
 	}
-	if !strings.Contains(got, "prefix") || !strings.Contains(got, "tail") {
-		t.Fatalf("describeError = %q, want complete response body", got)
-	}
-	if !strings.Contains(got, secret) {
-		t.Fatal("describeError omitted raw upstream body content")
-	}
-	reader := resp.Body.(*countingBody)
-	if reader.read != len(body) {
-		t.Fatalf("describeError read %d bytes, want complete body of %d", reader.read, len(body))
+	if resp.Body.(*countingBody).read != 1<<20 {
+		t.Fatal("response was not bounded")
 	}
 }
 
-func TestDescribeErrorPreservesDrainFailure(t *testing.T) {
-	readErr := errors.New("MAS error response drain failed")
-	resp := &http.Response{StatusCode: http.StatusBadGateway, Body: &countingBody{reader: strings.NewReader("error"), err: readErr}}
-
-	got, err := describeError(resp)
-	if !strings.HasPrefix(got, "status 502") || !errors.Is(err, readErr) || !strings.Contains(err.Error(), "MAS error response drain failed") {
-		t.Fatalf("describeError = %q, %v, want complete status and preserved drain failure", got, err)
+func TestResponseErrorPreservesReadAndCloseFailures(t *testing.T) {
+	readErr := errors.New("read failed")
+	closeErr := errors.New("close failed")
+	resp := &http.Response{StatusCode: 502, Body: &closeErrorBody{reader: &countingBody{reader: strings.NewReader("private"), err: readErr}, closeErr: closeErr}}
+	err := responseError("MAS test", resp)
+	if !errors.Is(err, readErr) || !errors.Is(err, closeErr) || strings.Contains(err.Error(), "private") {
+		t.Fatal(err)
 	}
 }
 
@@ -144,7 +135,7 @@ func TestClientPreservesResponseCloseFailure(t *testing.T) {
 	}
 }
 
-func TestClientStatusDiagnosticRetainsRawBodyAndCloseFailure(t *testing.T) {
+func TestClientStatusDiagnosticOmitsRawBodyAndPreservesCloseFailure(t *testing.T) {
 	secret := "client_secret=mas-client-secret"
 	userID := testULID("diagnostic-user")
 	closeErr := errors.New("close response failed for " + userID)
@@ -162,8 +153,8 @@ func TestClientStatusDiagnosticRetainsRawBodyAndCloseFailure(t *testing.T) {
 	})
 	var out paginatedResponse[User]
 	err := client.get(context.Background(), "/api/admin/v1/users/"+userID, &out)
-	if err == nil || !strings.Contains(err.Error(), "provider detail "+secret+" "+userID+" tail") || !errors.Is(err, closeErr) {
-		t.Fatalf("MAS admin status error = %v, want complete raw body and close failure", err)
+	if err == nil || strings.Contains(err.Error(), secret) || !errors.Is(err, closeErr) {
+		t.Fatalf("MAS admin status error = %v, want private response body and preserved close failure", err)
 	}
 }
 

@@ -33,6 +33,7 @@ async def test_16_owner_delete_uses_native_auth_and_ownership(f):
         for token, media, expected in (
             (None, media_id, 401),
             ("fixture-" + OTHER, media_id, 403),
+            ("fixture-" + OWNER, "invalid-id", 400),
             ("fixture-" + OWNER, "Z" * 24, 404),
             ("fixture-" + OWNER, media_id, 200),
             ("fixture-" + OWNER, media_id, 404),
@@ -60,7 +61,8 @@ async def test_17_synchronous_delete_failure_and_retry(f):
     with patch("synapse.media.media_repository.os.remove", side_effect=fail_original):
         try:
             await f.module._delete_media(media_id)
-        except OSError:
+        except Exception as error:
+            assert getattr(error, "code", None) == 503
             pass
         else:
             raise AssertionError("Physical deletion failure was acknowledged")
@@ -74,7 +76,8 @@ async def test_17_synchronous_delete_failure_and_retry(f):
     with patch("shutil.os.unlink", side_effect=fail_thumbnail):
         try:
             await f.module._delete_media(media_id)
-        except OSError:
+        except Exception as error:
+            assert getattr(error, "code", None) == 503
             pass
         else:
             raise AssertionError("Thumbnail failure was acknowledged")
@@ -129,4 +132,20 @@ async def test_18_media_filesystem_work_uses_threadpool(f):
     for operation, calls in observed.items():
         assert calls and all(thread != reactor_thread for thread in calls), operation
     assert cleanup_threads == [reactor_thread], "Async metadata cleanup left reactor"
+    assert await f.store.get_local_media(media_id) is None
+
+async def test_19_metadata_failure_preserves_retryable_ownership(f):
+    from synapse.api.errors import SynapseError
+    media_id = await f.upload()
+    original = pathlib.Path(f.repo.filepaths.local_media_filepath(media_id))
+    with patch.object(f.store, "delete_url_cache_media", side_effect=RuntimeError("metadata unavailable")):
+        try:
+            await f.module._delete_media(media_id)
+        except SynapseError as error:
+            assert error.code == 503 and "metadata cleanup unconfirmed" in error.msg
+        else:
+            raise AssertionError("Metadata failure was acknowledged")
+    assert not original.exists()
+    assert await f.store.get_local_media(media_id) is not None
+    await f.module._delete_media(media_id)
     assert await f.store.get_local_media(media_id) is None

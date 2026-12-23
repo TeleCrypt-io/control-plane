@@ -82,7 +82,7 @@ class TcController:
     def __init__(self, config: dict[str, Any], api: ModuleApi) -> None:
         self._api = api
         # These pinned internals are necessary: stock ModuleApi has no committed-media
-        # lookup/deletion API. The wheel is tested against the exact upstream image.
+        # lookup/deletion API. The module is tested against the exact upstream image.
         self._store = api._hs.get_datastores().main
         self._clock = api._hs.get_clock()
         api.register_web_resource(OWNER_MEDIA_PATH, OwnerMediaResource(self))
@@ -114,7 +114,7 @@ class TcController:
             initial_state = []
         if any(_is_vault_event(event) for event in initial_state):
             if await self._get_user_type(user_id) != PAID:
-                return Codes.FORBIDDEN, {"error": _STORAGE_DENIAL_MESSAGE}
+                return Codes.FORBIDDEN, {"error": _STORAGE_DENIAL_MESSAGE, "org.telecrypt.reason": "paid_storage_required"}
         if not any(
             _event_type(event) == "m.room.encryption"
             and _event_state_key(event) in (None, "")
@@ -162,13 +162,16 @@ class TcController:
                     continue
                 raise OSError("Media remains on disk")
 
-        await make_deferred_yieldable(threads.deferToThread(delete_files))
-        # Match the pinned repository's asynchronous metadata cleanup, on reactor.
-        await self._store.delete_remote_media(repo.server_name, media_id)
-        await self._store.delete_url_cache((media_id,))
-        await self._store.delete_url_cache_media((media_id,))
-        if await self._store.get_local_media(media_id) is not None:
-            raise OSError("Media metadata remains")
+        try:
+            await make_deferred_yieldable(threads.deferToThread(delete_files))
+        except OSError:
+            raise SynapseError(503, "Physical media deletion incomplete; retry", Codes.UNKNOWN) from None
+        # Ordinary owned media has no URL-cache or remote-cache metadata. The
+        # native operation deletes local ownership and thumbnails in one transaction.
+        try:
+            await self._store.delete_url_cache_media((media_id,))
+        except Exception:
+            raise SynapseError(503, "Media bytes removed; metadata cleanup unconfirmed; retry", Codes.UNKNOWN) from None
 
 
 class OwnerMediaResource(DirectServeJsonResource):
@@ -186,7 +189,7 @@ class OwnerMediaResource(DirectServeJsonResource):
         requester = await controller._api.get_user_by_req(request)
         media_id = request.path.decode("ascii", errors="replace").removeprefix(OWNER_MEDIA_PATH + "/")
         if not _local_media_id(media_id):
-            raise SynapseError(404, "Media not found", Codes.NOT_FOUND)
+            raise SynapseError(400, "Invalid ordinary local media identifier", Codes.INVALID_PARAM)
         async with self._media_locks.queue(media_id):
             media = await controller._store.get_local_media(media_id)
             if media is None or media.url_cache:
@@ -195,6 +198,8 @@ class OwnerMediaResource(DirectServeJsonResource):
                 raise SynapseError(403, "Media belongs to another user", Codes.FORBIDDEN)
             try:
                 await controller._delete_media(media_id)
+            except SynapseError:
+                raise
             except Exception:
                 logger.error("tc_controller: owner media deletion failed; retry required")
                 raise SynapseError(503, "Media deletion failed; retry", Codes.UNKNOWN) from None

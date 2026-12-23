@@ -21,6 +21,8 @@ type Principal struct {
 type Plan struct {
 	// TierID is the stable billing identifier. DisplayName is presentation only;
 	// Plan must never use it as an authorization or provider key.
+	State                     string `json:"state"`
+	CanAttachMember           bool   `json:"can_attach_member"`
 	TierID                    int16  `json:"tier_id"`
 	DisplayName               string `json:"display_name"`
 	MonthlyCents              int64  `json:"monthly_cents"`
@@ -69,10 +71,18 @@ type Member struct {
 }
 
 // PlanState is all information the Plan renderer needs for one authenticated principal.
+type BillingState struct {
+	Status                    string `json:"status"`
+	Ownership                 string `json:"ownership"`
+	HasBillingAccount         bool   `json:"has_billing_account"`
+	HasManageableSubscription bool   `json:"has_manageable_subscription"`
+}
+
 type PlanState struct {
-	MXID    string   `json:"mxid"`
-	Plan    *Plan    `json:"plan"`
-	Members []Member `json:"members"`
+	Billing BillingState `json:"billing"`
+	MXID    string       `json:"mxid"`
+	Plan    *Plan        `json:"plan"`
+	Members []Member     `json:"members"`
 }
 
 // CheckoutPlan is one of Cashier's fixed paid tiers.

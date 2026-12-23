@@ -1,8 +1,8 @@
-"""Installed-wheel behavioral tests against REAL pinned stock Synapse.
+"""Standalone-module behavioral tests against REAL pinned stock Synapse.
 
 Uses a real HomeServer, ModuleApi, callback dispatchers, SQLite event/media store,
 MediaRepository. PostgreSQL uses a disposable
-database when TC_TEST_POSTGRES=1. Only failure injection is mocked.
+database when TEST_DATABASE_URL is set. Only failure injection is mocked.
 Run inside the pinned upstream image; no Synapse fork or test dependency needed.
 """
 
@@ -14,7 +14,6 @@ import logging
 import os
 import pathlib
 import shutil
-import site
 import sys
 import tempfile
 import traceback
@@ -24,7 +23,10 @@ source_dir = pathlib.Path(__file__).resolve().parent
 sys.path[:] = [p for p in sys.path if pathlib.Path(p or ".").resolve() != source_dir]
 
 import synapse
-import tc_controller
+spec = importlib.util.spec_from_file_location("tc_controller", source_dir / "__init__.py", submodule_search_locations=[str(source_dir)])
+tc_controller = importlib.util.module_from_spec(spec)
+sys.modules["tc_controller"] = tc_controller
+spec.loader.exec_module(tc_controller)
 from synapse.api.errors import Codes, SynapseError
 from synapse.app.homeserver import create_homeserver
 from synapse.config.homeserver import HomeServerConfig
@@ -50,7 +52,7 @@ from tc_controller import (
 
 assert synapse.__version__ == "1.166.0", synapse.__version__
 module_path = pathlib.Path(tc_controller.__file__).resolve()
-assert any(pathlib.Path(p).resolve() in module_path.parents for p in site.getsitepackages()), module_path
+assert module_path == source_dir / "__init__.py", module_path
 MAX_MEDIA_BYTES = 128 * 1024**2
 TOKEN = "c" * 64
 OWNER = "@owner:test"
@@ -66,22 +68,19 @@ class Fixture:
         self.reactor = reactor
         self.root = pathlib.Path(tempfile.mkdtemp(prefix="tc-stock-"))
         self.pg_database = None
-        if os.environ.get("TC_TEST_POSTGRES"):
+        if os.environ.get("TEST_DATABASE_URL"):
             from psycopg2 import sql
             self.pg_database = self.root.name.replace("-", "_")
             connection = self.pg_connection()
             try:
-                connection.cursor().execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(self.pg_database)))
+                connection.cursor().execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C'").format(sql.Identifier(self.pg_database)))
             finally:
                 connection.close()
         self.module_config = {}
 
     def pg_connection(self):
         import psycopg2
-        connection = psycopg2.connect(
-            host="127.0.0.1", port=int(os.environ.get("TC_TEST_POSTGRES_PORT", "5432")),
-            dbname="telecrypt_test", user="telecrypt_test", password="telecrypt_test",
-        )
+        connection = psycopg2.connect(os.environ["TEST_DATABASE_URL"])
         connection.autocommit = True
         return connection
 
@@ -98,11 +97,12 @@ class Fixture:
             "rc_admin_redaction": {"per_second": 0, "burst_count": 1000},
             "rc_joins": {"local": {"per_second": 0, "burst_count": 1000}},
         }
-        if os.environ.get("TC_TEST_POSTGRES"):
+        if os.environ.get("TEST_DATABASE_URL"):
+            from psycopg2.extensions import parse_dsn
+            args = parse_dsn(os.environ["TEST_DATABASE_URL"])
+            args.pop("dbname", None)
             data["database"] = {"name": "psycopg2", "args": {
-                "host": "127.0.0.1", "port": int(os.environ.get("TC_TEST_POSTGRES_PORT", "5432")),
-                "database": self.pg_database, "user": "telecrypt_test", "password": "telecrypt_test",
-                "cp_min": 1, "cp_max": 5,
+                **args, "database": self.pg_database, "cp_min": 1, "cp_max": 5,
             }}
         config.generate_missing_files(data, root)
         config.parse_config_dict(data, root, root)
@@ -183,7 +183,9 @@ async def test_03_real_room_creation_vault_conversion_and_e2ee(f):
         try:
             await f.room(user, vault=True)
         except SynapseError as error:
-            assert error.code == 403
+            assert error.code == 403 and error.errcode == Codes.FORBIDDEN
+            assert "Storage rooms require" in error.error_dict(None)["error"]
+            assert error.error_dict(None)["org.telecrypt.reason"] == "paid_storage_required"
         else:
             raise AssertionError("Unpaid vault creation succeeded")
         room = await f.room(user)
@@ -291,7 +293,7 @@ async def test_11_real_http_upload_gating_and_async_upload(f):
 
 
 
-from tc_controller.tests.owner_media import test_16_owner_delete_uses_native_auth_and_ownership, test_17_synchronous_delete_failure_and_retry, test_18_media_filesystem_work_uses_threadpool
+from tc_controller.tests.owner_media import test_16_owner_delete_uses_native_auth_and_ownership, test_17_synchronous_delete_failure_and_retry, test_18_media_filesystem_work_uses_threadpool, test_19_metadata_failure_preserves_retryable_ownership
 
 async def main(reactor):
     logging.basicConfig(level=logging.ERROR)

@@ -12,7 +12,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/janitor ./cmd/jani
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/plan ./cmd/plan
 
 # Public Plan and scheduled Janitor share a minimal runtime with CA certificates.
-# GitHub Actions publishes the policy separately as a wheel for stock Synapse.
+# GitHub Actions publishes the policy separately as a standalone module for stock Synapse.
 FROM scratch AS controlplane
 LABEL org.opencontainers.image.source="https://github.com/TeleCrypt-io/control-plane"
 LABEL org.opencontainers.image.licenses="BUSL-1.1"

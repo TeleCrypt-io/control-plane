@@ -47,15 +47,15 @@
         </section>
 
         <div class="plan-grid">
-          <section class="card tc-surface plan-overview" aria-labelledby="subscription-title">
+          <section data-plan-overview class="card tc-surface plan-overview" aria-labelledby="subscription-title">
             <div class="card-heading">
               <div>
                 <p class="eyebrow">SUBSCRIPTION</p>
                 <h2 id="subscription-title">Plan status</h2>
               </div>
-              <span class="status-pill">{{.Plan.AccessStatus}}</span>
+              <span class="status-pill">{{.Plan.State}}</span>
             </div>
-            <dl class="metrics">
+            <dl class="metrics" data-overview-metrics>
               {{if .Plan.DisplayName}}<div><dt>Plan</dt><dd>{{.Plan.DisplayName}}</dd></div>{{end}}
               {{if ge .Plan.MonthlyCents 0}}<div><dt>Price</dt><dd>{{.Plan.MonthlyPrice}}</dd></div>{{end}}
               {{if gt .Plan.MemberLimit 0}}<div><dt>Member limit</dt><dd>{{.Plan.MemberLimit}}</dd></div>{{end}}
@@ -67,6 +67,9 @@
             <p role="status">Your team has {{.MemberExcess}} more member{{if ne .MemberExcess 1}}s{{end}} than this plan allows. Existing members keep their paid access. New joins are blocked until there is room; choose whom to remove below.</p>
             {{end}}
             <div class="card-actions billing-links">
+              {{if .BillingRecovery}}
+              <p role="status" data-billing-recovery>Your previous subscription has recovered while you belong to another team. Your membership has been kept. Open the billing portal to view, manage or cancel that separate subscription.</p>
+              {{end}}
               {{if .BillingPortalURL}}
               <p>Open the hosted billing portal to manage your subscription or view billing history.</p>
               <a class="btn" href="{{.BillingPortalURL}}" target="_blank" rel="noopener noreferrer">Open billing portal</a>
@@ -98,7 +101,7 @@
               <li class="empty-state">No members attached yet.</li>
               {{end}}
             </ul>
-            {{if .IsBillingOwner}}<form id="add-member" class="add-member">
+            {{if .Plan.CanAttachMember}}<form method="post" action="/plan/members/add" id="add-member" class="add-member">
               <label for="member-mxid">Add a Matrix ID</label>
               <div>
                 <input class="tc-field" id="member-mxid" name="mxid" placeholder="@name:server" required>
@@ -134,7 +137,7 @@
 </html>
 
 {{define "checkout"}}
-<form data-checkout>
+<form method="post" action="/plan/checkout" data-checkout>
  <label>Billing email <input name="email" type="email" autocomplete="email" required maxlength="254"></label>
  <label>Billing country (two-letter code) <input name="country" autocomplete="country" required pattern="[A-Za-z]{2}" maxlength="2" placeholder="US"></label>
  <label>Plan <select name="tier">{{range .CheckoutPlans}}<option value="{{.Tier}}">{{.DisplayName}} · {{.MonthlyPrice}} · {{.StorageAllowance}} · {{.MemberLimit}} members</option>{{end}}</select></label>

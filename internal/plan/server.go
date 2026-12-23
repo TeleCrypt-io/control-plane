@@ -155,6 +155,10 @@ func (s *Server) handlePlan(w http.ResponseWriter, r *http.Request) {
 		mxid = state.MXID
 		data.MXID = mxid
 		data.Plan, data.Members = state.Plan, state.Members
+		data.BillingRecovery = state.Billing.Ownership == "recovery_conflict"
+		if state.Billing.HasBillingAccount {
+			data.BillingPortalURL = s.cfg.BillingPortalURL
+		}
 		if state.Plan == nil {
 			for _, tier := range data.Catalog {
 				if tier.TierID > 0 {
@@ -168,7 +172,7 @@ func (s *Server) handlePlan(w http.ResponseWriter, r *http.Request) {
 			if state.Plan.HasBillingAccount {
 				data.BillingPortalURL = s.cfg.BillingPortalURL
 			}
-			if !state.Plan.HasManageableSubscription {
+			if !state.Billing.HasManageableSubscription && !state.Plan.HasManageableSubscription {
 				for _, tier := range data.Catalog {
 					if tier.TierID > 0 {
 						data.CheckoutPlans = append(data.CheckoutPlans, tier)
@@ -557,6 +561,7 @@ type pageData struct {
 	Catalog            []CheckoutPlan
 	BillingPortalURL   string
 	IsBillingOwner     bool
+	BillingRecovery    bool
 	MemberExcess       int
 }
 

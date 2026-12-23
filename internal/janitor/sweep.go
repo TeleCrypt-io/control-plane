@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -98,13 +97,11 @@ func (s *Sweeper) finishExternalRemoval(ctx context.Context, mxid string, users 
 	}
 	user, ok := users[localpart]
 	if !ok {
-		slog.Info("janitor: MAS account already absent; removal is terminal", "mxid", mxid)
-		return nil
+		return errors.New("MAS identity is absent; Synapse deactivation is unresolved; Cashier will reconcile its native state")
 	}
 	if user.DeactivatedAt == nil {
 		if err := remover.DeactivateUser(ctx, user.ID); errors.Is(err, masadmin.ErrUserNotFound) {
-			slog.Info("janitor: MAS account already absent; removal is terminal", "mxid", mxid)
-			return nil
+			return errors.New("MAS identity disappeared during deactivation; Synapse deactivation is unresolved; Cashier will reconcile its native state")
 		} else if err != nil {
 			return httpdiag.WrapCause("janitor: deactivate MAS account", err)
 		}

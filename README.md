@@ -21,23 +21,20 @@ Plan cannot assert another user through an identity header. Only Janitor retains
 Sponsor account lock and unlock actions are not part of Plan.
 Plan posts the selected fixed tier, billing email and billing country to Cashier's authenticated
 `POST /internal/cashier/checkout` endpoint. Cashier creates the Dodo subscription, commits the
-buyer binding and only then returns its payment link. Plan holds no Dodo API key and no longer
-reads `PLAN_BILLING_LINK_*`. Keep `PLAN_BILLING_PORTAL_URL` for existing billing management.
-Deploy this image with Cashier 0.4.46 or later; the checkout contract and provider configuration
-are documented in Cashier's README. Repeating the same pending tier resumes its committed link;
+buyer binding and only then returns its payment link. Plan holds no Dodo API key. `PLAN_BILLING_PORTAL_URL` supplies the hosted billing-management path. The checkout contract and provider configuration are documented in Cashier's README. Repeating the same pending tier resumes its committed link;
 a competing tier or manageable subscription is rejected by Cashier.
 
 Attached members have a self-service `/plan/members/leave` action. Plan forwards the user's access token with the member-removal command;
 Cashier is responsible for allowing only the caller's own membership and for enforcing that the
-billing owner cannot leave while other members remain.
+billing owner cannot leave their own team.
 
 Janitor is a scheduled one-shot process with MAS administration only. It completes pending
 MAS deactivation/erasure requested by Cashier and emails signup digests. Cashier owns its
 in-process maintenance loop, suspension, usage polling and bulk media deletion. The daily digest
-reports every account created in the last 24 hours, including accounts without email. Janitor has no
+uses a rolling 24-hour window at each run and reports accounts created within that window, including accounts without email. It has no persistent reporting cursor or catch-up guarantee for missed runs. Janitor has no
 Synapse client, credential, storage sweep or billing relay.
 
-Cashier filters protected identities before returning due removals. Janitor has
+Cashier rechecks current Synapse administrators and configured protected identities before returning due removals. Janitor follows the bounded feed's `next_after` cursor until empty; no single response grows with the total population. Missing MAS accounts are reported as unresolved discrepancies, never treated as proof of Synapse deactivation. Cashier independently reconciles exact native Synapse state on its next maintenance sweep. Janitor has
 read-only access to Cashier and no billing-environment configuration. After MAS
 deactivation, Cashier's next sweep deletes media and completes removal.
 
@@ -74,7 +71,7 @@ An authenticated uploader deletes local media with
 `DELETE /_matrix/client/unstable/io.telecrypt/media/{media_id}`. Synapse authenticates
 an ordinary Matrix user token; only the exact stored uploader may delete it. The endpoint
 uses the same verified original/thumbnail deletion helper: owner success is 200, another
-user receives 403, missing media 404, and no credential 401. Stock Synapse's leaf client
+user receives 403, malformed or unsupported ordinary media IDs 400 (`M_INVALID_PARAM`), absent ordinary media 404 (`M_NOT_FOUND`), and no credential 401. A physical deletion failure returns retryable 503; if bytes were removed but metadata cleanup failed, the 503 explicitly describes unconfirmed metadata cleanup; failed metadata transactions retain ownership for retry. Paid-only Storage room creation returns `M_FORBIDDEN` with the reason `org.telecrypt.reason: paid_storage_required`. Stock Synapse's leaf client
 router requires registering the module at `/_telecrypt/media`; Matrix HAProxy maps only
 the public client path above to it. Admin paths remain private.
 
@@ -93,15 +90,12 @@ GitHub Actions runs the Go and policy checks on pull requests and pushes to
 `main`. Pushing an annotated numeric `X.Y.Z` tag runs those checks, builds and
 publishes the control-plane image to GHCR, smoke-tests the published image,
 then creates a GitHub release containing only the standalone
-`__init__.py` policy module and SHA-256 digest. GitHub native artifact attestations cover the image and policy assets. The workflow verifies the wheel checksum, tag object, and
+`__init__.py` policy module and SHA-256 digest. GitHub native artifact attestations cover the image and policy assets. The workflow verifies the standalone module checksum, tag object, and
 source commit and serializes publication for each tag.
 
-The checks can also run locally with `scripts/check.sh`. Install Go 1.27.4,
-Python 3.12.14, and Docker; set `TEST_DATABASE_URL` to a disposable PostgreSQL
-17 database. The script runs Go tests and vet, builds the policy wheel using
-hash-pinned test requirements, then pulls the pinned Synapse image and tests
-the wheel inside it against SQLite and a disposable PostgreSQL database
-(using the test server credentials and creating/removing its own database). Generated wheel output stays in `dist/tc-controller`.
+The checks can also run locally with `scripts/check.sh`. Install the selected Go toolchain and Docker (or set `CONTAINER_ENGINE=podman`); set `TEST_DATABASE_URL` to a disposable PostgreSQL 17 database with database-creation permission. The script runs Go race tests and vet, then loads the standalone source directly inside the pinned stock Synapse image against SQLite and a disposable PostgreSQL database. The test inherits the supplied connection URL and creates/removes its own isolated database. No wheel is built or installed. Generated standalone assets stay in `dist/tc-controller`; release names remain `__init__.py` and `__init__.py.sha256`, with GitHub artifact attestations.
+
+Plan uses Cashier's explicit `plan.state` and `can_attach_member` capabilities. Grace is displayed separately from an active subscription; Free teams have no attachment form. Billing ownership is independent of current membership: a recovered separate subscription remains visible through an explicit resolution message and portal link. Plan's Cashier HTTP client allows 35 seconds, beyond Cashier's 25-second serving budget. Ambiguous failures refresh the authoritative overview before retrying; definitive billing-input errors retain the form. Native forms use POST and unsupported non-JSON submissions are safely rejected without placing inputs in URLs.
 
 Publishing a component release does not deploy or promote an environment.
 Salt Pillar selects the published image for deployment, and Salt SSH pulls it

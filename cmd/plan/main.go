@@ -46,7 +46,7 @@ func run() error {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
 	transport := plan.SocketTransport(plan.EgressSocket)
-	cashierClient, err := plan.NewHTTPCashierClient(plan.CashierOrigin, &http.Client{Transport: transport, Timeout: 15 * time.Second})
+	cashierClient, err := plan.NewHTTPCashierClient(plan.CashierOrigin, &http.Client{Transport: transport, Timeout: 35 * time.Second})
 	if err != nil {
 		slog.Error("cashier client", "error", err.Error())
 		return err

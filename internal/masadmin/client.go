@@ -109,10 +109,7 @@ func (c *Client) token(ctx context.Context) (token string, resultErr error) {
 		return "", masadminTransportError("masadmin: fetch token", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		description, drainErr := describeError(resp)
-		statusErr := fmt.Errorf("masadmin: fetch token: %s", description)
-		closeErr := httpdiag.WrapCause("masadmin response body close", resp.Body.Close())
-		return "", errors.Join(statusErr, drainErr, closeErr)
+		return "", responseError("masadmin: fetch token", resp)
 	}
 	defer func() { appendResponseBodyCloseError(&resultErr, resp.Body) }()
 
@@ -252,9 +249,7 @@ func (c *Client) changeUserState(ctx context.Context, userID, action string, bod
 		return userAttrs{}, errors.Join(fmt.Errorf("masadmin: %s user: %w", action, ErrUserNotFound), httpdiag.NewResponseError("masadmin: "+action+" user not-found response", resp.StatusCode, body, readErr, closeErr))
 	}
 	if resp.StatusCode != http.StatusOK {
-		description, drainErr := describeError(resp)
-		closeErr := httpdiag.WrapCause("masadmin response body close", resp.Body.Close())
-		return userAttrs{}, errors.Join(fmt.Errorf("masadmin: %s user: %s", action, description), drainErr, closeErr)
+		return userAttrs{}, responseError("masadmin: "+action+" user", resp)
 	}
 	defer func() { appendResponseBodyCloseError(&resultErr, resp.Body) }()
 	var out struct {
@@ -333,9 +328,7 @@ func (c *Client) get(ctx context.Context, path string, out any) (resultErr error
 		return errors.Join(ErrUserNotFound, httpdiag.NewResponseError("masadmin not-found response", resp.StatusCode, body, readErr, closeErr))
 	}
 	if resp.StatusCode != http.StatusOK {
-		description, drainErr := describeError(resp)
-		closeErr := httpdiag.WrapCause("masadmin response body close", resp.Body.Close())
-		return errors.Join(fmt.Errorf("%s", description), drainErr, closeErr)
+		return responseError("masadmin: request", resp)
 	}
 	defer func() { appendResponseBodyCloseError(&resultErr, resp.Body) }()
 	return jsonbody.Decode(resp.Body, out)
@@ -359,16 +352,7 @@ func masadminTransportError(prefix string, err error) error {
 	return httpdiag.WrapCause(prefix, err)
 }
 
-// describeError reads the complete response body. The caller closes the response so any close
-// failure can be joined with the status and read failures at that boundary.
-func describeError(resp *http.Response) (string, error) {
-	body, readErr := httpdiag.ReadBody(resp.Body)
-	diagnostic := fmt.Sprintf("status %d", resp.StatusCode)
-	if body != "" {
-		diagnostic += ": body=" + strconv.Quote(body)
-	}
-	if readErr != nil {
-		return diagnostic, httpdiag.WrapCause("masadmin error response read", readErr)
-	}
-	return diagnostic, nil
+func responseError(operation string, resp *http.Response) error {
+	body, readErr, closeErr := httpdiag.ReadAndClose(resp.Body)
+	return httpdiag.NewResponseError(operation, resp.StatusCode, body, readErr, closeErr)
 }

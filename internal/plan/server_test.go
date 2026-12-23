@@ -466,13 +466,14 @@ func TestServerRoutesNewAndExistingSubscriptionsThroughExpectedBillingFlow(t *te
 		{
 			name: "existing subscriber",
 			plan: &Plan{
+				State: "active", CanAttachMember: true,
 				AccessStatus: "paid", BillingOwnerMXID: "@alice:stage.telecrypt.io", HasBillingAccount: true, HasManageableSubscription: true,
 				DisplayName: "Team", MonthlyCents: 2500, MemberLimit: 3,
 			},
 			members: []Member{{MXID: "@alice:stage.telecrypt.io"}, {MXID: "@member:stage.telecrypt.io"}},
 			want: []string{
 				`href="https://billing.example/portal" target="_blank" rel="noopener noreferrer">Open billing portal</a>`,
-				"paid", "id=\"add-member\"", "data-mxid=\"@member:stage.telecrypt.io\"",
+				"active", "id=\"add-member\"", "data-mxid=\"@member:stage.telecrypt.io\"",
 			},
 			notWant: []string{"checkout.example", "Choose a fixed plan"},
 		},
@@ -941,5 +942,54 @@ func TestInsufficientTeamStorageHasActionableMessage(t *testing.T) {
 	server.ServeHTTP(rec, req)
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "does not have enough storage") || !strings.Contains(rec.Body.String(), "Free some space") {
 		t.Fatal("storage shortage was not actionable")
+	}
+}
+
+func TestRecoveredSeparateSubscriptionRemainsVisibleAndManageable(t *testing.T) {
+	body := renderAuthenticatedPlan(t, PlanState{
+		Plan:    &Plan{State: "active", AccessStatus: "paid", BillingOwnerMXID: "@new-owner:stage.telecrypt.io", MemberLimit: 3},
+		Billing: BillingState{Status: "active", Ownership: "recovery_conflict", HasBillingAccount: true, HasManageableSubscription: true},
+		Members: []Member{{MXID: "@alice:stage.telecrypt.io"}, {MXID: "@new-owner:stage.telecrypt.io"}},
+	})
+	for _, want := range []string{"data-billing-recovery", "Your membership has been kept", "manage or cancel", `href="https://billing.example/portal"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("recovery path missing %q", want)
+		}
+	}
+	if strings.Contains(body, `id="add-member"`) {
+		t.Fatal("new team's member offered attach controls")
+	}
+}
+
+func TestFreeAndGracePlansHaveExplicitStateAndNoAttachmentForm(t *testing.T) {
+	for _, state := range []string{"free", "grace"} {
+		body := renderAuthenticatedPlan(t, PlanState{Plan: &Plan{State: state, AccessStatus: "paid", BillingOwnerMXID: "@alice:stage.telecrypt.io", MemberLimit: 3}})
+		if strings.Contains(body, `id="add-member"`) || !strings.Contains(body, `class="status-pill">`+state+`</span>`) {
+			t.Fatal("incorrect plan capabilities", state)
+		}
+	}
+}
+
+func TestNativeFormsPostSafelyWithoutJavaScript(t *testing.T) {
+	server := testServer()
+	for _, route := range []string{"/plan/checkout", "/plan/members/add"} {
+		req := authenticatedPlanRequest(t, server, "POST", route, "email=private%40example.org&country=US&mxid=%40private%3Atest")
+		req.Header.Set("Origin", "https://backend.stage.telecrypt.io")
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		server.ServeHTTP(rec, req)
+		if rec.Code != 400 || rec.Header().Get("Location") != "" {
+			t.Fatal("unsafe native submission", rec.Code, rec.Header())
+		}
+	}
+}
+
+func TestPendingCheckoutKeepsItsResumeForm(t *testing.T) {
+	body := renderAuthenticatedPlan(t, PlanState{
+		Plan:    &Plan{State: "free", BillingOwnerMXID: "@alice:stage.telecrypt.io", MemberLimit: 1},
+		Billing: BillingState{Status: "pending", Ownership: "current_team"},
+	})
+	if !strings.Contains(body, `action="/plan/checkout" data-checkout`) || !strings.Contains(body, `value="team"`) {
+		t.Fatal("pending checkout cannot be resumed")
 	}
 }
