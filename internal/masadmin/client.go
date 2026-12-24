@@ -208,8 +208,7 @@ func listQuery(after string) string {
 }
 
 // DeactivateUser permanently removes a MAS account and asks the homeserver to erase its
-// account-owned data. This is reserved for Janitor's terminal lifecycle operation; Plan never
-// receives this client or its credential.
+// account-owned data.
 func (c *Client) DeactivateUser(ctx context.Context, userID string) error {
 	if !validMASULID(userID) {
 		return fmt.Errorf("masadmin: deactivate user: invalid user identity")
@@ -220,6 +219,59 @@ func (c *Client) DeactivateUser(ctx context.Context, userID string) error {
 	}
 	if attrs.DeactivatedAt == nil {
 		return fmt.Errorf("masadmin: deactivate user: response had no deactivated_at")
+	}
+	return nil
+}
+
+// GetUserByUsername resolves one MAS account by its localpart username.
+func (c *Client) GetUserByUsername(ctx context.Context, username string) (User, error) {
+	if !validMASUsername(username) {
+		return User{}, fmt.Errorf("masadmin: get user by username: invalid username")
+	}
+	var out struct {
+		Data resource[userAttrs] `json:"data"`
+	}
+	if err := c.get(ctx, "/api/admin/v1/users/by-username/"+url.PathEscape(username), &out); err != nil {
+		return User{}, fmt.Errorf("masadmin: get user by username: %w", err)
+	}
+	if !validMASULID(out.Data.ID) || out.Data.Attributes.Username != username || out.Data.Attributes.CreatedAt.IsZero() {
+		return User{}, fmt.Errorf("masadmin: get user by username returned unexpected identity")
+	}
+	return User{
+		ID:            out.Data.ID,
+		Username:      out.Data.Attributes.Username,
+		CreatedAt:     out.Data.Attributes.CreatedAt,
+		LockedAt:      out.Data.Attributes.LockedAt,
+		DeactivatedAt: out.Data.Attributes.DeactivatedAt,
+	}, nil
+}
+
+// LockUser locks a MAS account so locked_at records the billing-suspension start time.
+func (c *Client) LockUser(ctx context.Context, userID string) error {
+	if !validMASULID(userID) {
+		return fmt.Errorf("masadmin: lock user: invalid user identity")
+	}
+	attrs, err := c.changeUserState(ctx, userID, "lock", map[string]any{})
+	if err != nil {
+		return err
+	}
+	if attrs.LockedAt == nil {
+		return fmt.Errorf("masadmin: lock user: response had no locked_at")
+	}
+	return nil
+}
+
+// UnlockUser clears a MAS account lock (used by Cashier only for billing_locked recovery).
+func (c *Client) UnlockUser(ctx context.Context, userID string) error {
+	if !validMASULID(userID) {
+		return fmt.Errorf("masadmin: unlock user: invalid user identity")
+	}
+	attrs, err := c.changeUserState(ctx, userID, "unlock", map[string]any{})
+	if err != nil {
+		return err
+	}
+	if attrs.LockedAt != nil {
+		return fmt.Errorf("masadmin: unlock user: response still had locked_at")
 	}
 	return nil
 }

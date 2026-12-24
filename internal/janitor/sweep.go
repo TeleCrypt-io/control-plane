@@ -1,30 +1,45 @@
-// Package janitor implements one scheduled lifecycle-maintenance run. It has no HTTP server.
-// Cashier owns entitlement and lifecycle state; Janitor performs the external maintenance work.
+// Package janitor implements one scheduled lifecycle-maintenance run with zero custom database.
+// Suspension age derives from MAS created_at and locked_at; billing locks are marked by
+// Synapse user_type == "billing_locked" so deliberate operator MAS locks are never touched.
 package janitor
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/TeleCrypt-io/controlplane/internal/httpdiag"
 	"github.com/TeleCrypt-io/controlplane/internal/masadmin"
+	"github.com/TeleCrypt-io/controlplane/internal/synapseadmin"
+	"github.com/TeleCrypt-io/controlplane/internal/team"
+)
+
+const (
+	unpaidLockDelay  = 48 * time.Hour
+	removalLockDelay = 90 * 24 * time.Hour
 )
 
 type Config struct {
-	ServerName    string
-	OperatorEmail string
+	ServerName     string
+	OperatorEmail  string
+	ProtectedMXIDs []string
 }
 
-type masAdminClient interface {
+type MASClient interface {
 	ListUsers(context.Context) ([]masadmin.User, error)
+	LockUser(context.Context, string) error
+	DeactivateUser(context.Context, string) error
 }
 
-type masRemovalClient interface {
-	DeactivateUser(context.Context, string) error
+type SynapseClient interface {
+	ReadUser(context.Context, string) (synapseadmin.User, error)
+	SetUserType(context.Context, string, string) error
+	ReadGlobalAccountData(context.Context, string, string) (map[string]any, error)
+	DeleteAllMedia(context.Context, string) error
 }
 
 type Mailer interface {
@@ -32,81 +47,137 @@ type Mailer interface {
 }
 
 type Sweeper struct {
-	mas     masAdminClient
-	cashier cashierAPI
+	mas     MASClient
+	synapse SynapseClient
 	mailer  Mailer
 	cfg     Config
+	now     func() time.Time
 }
 
-func NewLifecycleSweeper(mas masAdminClient, cashier cashierAPI, mailer Mailer, cfg Config) *Sweeper {
-	return &Sweeper{mas: mas, cashier: cashier, mailer: mailer, cfg: cfg}
+func NewLifecycleSweeper(mas MASClient, synapse SynapseClient, mailer Mailer, cfg Config) *Sweeper {
+	return &Sweeper{
+		mas:     mas,
+		synapse: synapse,
+		mailer:  mailer,
+		cfg:     cfg,
+		now:     time.Now,
+	}
 }
 
-// Sweep completes pending MAS deactivations and sends the signup digest.
+// Sweep applies due unpaid billing locks (48h), due permanent removals (90d continuous
+// billing_locked), and sends the rolling 24-hour signup digest when configured.
 func (s *Sweeper) Sweep(ctx context.Context) error {
-	var failures error
 	users, err := s.mas.ListUsers(ctx)
 	if err != nil {
-		failures = errors.Join(failures, httpdiag.WrapCause("janitor: list users failed", err))
-	} else {
-		failures = errors.Join(failures, s.sweepAuthoritativeLifecycle(ctx, users))
+		return httpdiag.WrapCause("janitor: list users failed", err)
 	}
-	if err == nil && s.cfg.OperatorEmail != "" {
+	var failures error
+	failures = errors.Join(failures, s.sweepLifecycle(ctx, users))
+	if s.cfg.OperatorEmail != "" && s.mailer != nil {
 		failures = errors.Join(failures, s.sweepDigest(ctx, users))
 	}
-
 	return failures
 }
 
-func (s *Sweeper) sweepAuthoritativeLifecycle(ctx context.Context, users []masadmin.User) error {
+func (s *Sweeper) sweepLifecycle(ctx context.Context, users []masadmin.User) error {
+	now := s.now()
 	var failures error
-	actions, err := s.cashier.LifecycleActions(ctx)
-	if err != nil {
-		return errors.Join(failures, httpdiag.WrapCause("janitor: read lifecycle actions", err))
-	}
-	usersByUsername := make(map[string]masadmin.User, len(users))
 	for _, user := range users {
-		usersByUsername[user.Username] = user
-	}
-	for _, action := range actions {
 		if ctx.Err() != nil {
 			return errors.Join(failures, ctx.Err())
 		}
-		if err := s.executeLifecycleAction(ctx, action, usersByUsername); err != nil {
-			failures = errors.Join(failures, fmt.Errorf("janitor: %s %s: %w", action.Action, action.MXID, err))
+		if user.DeactivatedAt != nil {
+			continue
+		}
+		mxid := s.mxid(user.Username)
+		if mxid == "" || slices.Contains(s.cfg.ProtectedMXIDs, mxid) {
+			continue
+		}
+		synUser, err := s.synapse.ReadUser(ctx, mxid)
+		if errors.Is(err, synapseadmin.ErrUserNotFound) {
+			continue
+		}
+		if err != nil {
+			failures = errors.Join(failures, fmt.Errorf("janitor: read synapse user %s: %w", mxid, err))
+			continue
+		}
+		if synUser.Admin || synUser.Deactivated || synUser.Erased {
+			continue
+		}
+
+		// Case 1: 90 days continuously billing_locked -> permanent removal + media deletion.
+		if user.LockedAt != nil && synUser.UserType == team.BillingLockedUserType && !now.Before(user.LockedAt.Add(removalLockDelay)) {
+			if err := s.mas.DeactivateUser(ctx, user.ID); err != nil && !errors.Is(err, masadmin.ErrUserNotFound) {
+				failures = errors.Join(failures, fmt.Errorf("janitor: deactivate %s: %w", mxid, err))
+				continue
+			}
+			if err := s.synapse.DeleteAllMedia(ctx, mxid); err != nil {
+				failures = errors.Join(failures, fmt.Errorf("janitor: delete media %s: %w", mxid, err))
+			}
+			continue
+		}
+
+		// Case 2: 48h unpaid account (not paid owner, not mutual-consent team member) -> billing_locked + MAS lock.
+		// Include billing_locked when LockedAt is still nil so an interrupted lock retries cleanly.
+		if user.LockedAt == nil && !now.Before(user.CreatedAt.Add(unpaidLockDelay)) && isLockableUserType(synUser.UserType) {
+			if synUser.UserType != team.BillingLockedUserType {
+				inPaidTeam, err := s.isMutualPaidTeamMember(ctx, mxid)
+				if err != nil {
+					failures = errors.Join(failures, fmt.Errorf("janitor: check team %s: %w", mxid, err))
+					continue
+				}
+				if inPaidTeam {
+					continue
+				}
+				// Mark billing_locked in Synapse first so MAS lock is unambiguously billing-owned.
+				if err := s.synapse.SetUserType(ctx, mxid, team.BillingLockedUserType); err != nil {
+					failures = errors.Join(failures, fmt.Errorf("janitor: mark billing_locked %s: %w", mxid, err))
+					continue
+				}
+			}
+			if err := s.mas.LockUser(ctx, user.ID); err != nil {
+				failures = errors.Join(failures, fmt.Errorf("janitor: lock %s: %w", mxid, err))
+			}
 		}
 	}
 	return failures
 }
 
-func (s *Sweeper) executeLifecycleAction(ctx context.Context, action LifecycleAction, users map[string]masadmin.User) error {
-	if action.Action != "finish_removal" {
-		return fmt.Errorf("unknown MAS cleanup action %q", action.Action)
+func (s *Sweeper) isMutualPaidTeamMember(ctx context.Context, memberMXID string) (bool, error) {
+	memberData, err := s.synapse.ReadGlobalAccountData(ctx, memberMXID, team.AccountDataType)
+	if err != nil {
+		return false, err
 	}
-	return s.finishExternalRemoval(ctx, action.MXID, users)
+	ownerMXID, ok := team.OwnerClaimedByMember(memberData, memberMXID, s.cfg.ServerName)
+	if !ok {
+		return false, nil
+	}
+	owner, err := s.synapse.ReadUser(ctx, ownerMXID)
+	if errors.Is(err, synapseadmin.ErrUserNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if owner.Deactivated || owner.Erased {
+		return false, nil
+	}
+	tier, paid := team.PaidTier(owner.UserType)
+	if !paid {
+		return false, nil
+	}
+	ownerData, err := s.synapse.ReadGlobalAccountData(ctx, ownerMXID, team.AccountDataType)
+	if errors.Is(err, synapseadmin.ErrUserNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return team.MutualMember(memberData, ownerData, memberMXID, ownerMXID, s.cfg.ServerName, tier), nil
 }
 
-func (s *Sweeper) finishExternalRemoval(ctx context.Context, mxid string, users map[string]masadmin.User) error {
-	remover, ok := s.mas.(masRemovalClient)
-	if !ok {
-		return errors.New("MAS client does not support account deactivation")
-	}
-	localpart, domain, ok := strings.Cut(strings.TrimPrefix(mxid, "@"), ":")
-	if !strings.HasPrefix(mxid, "@") || !ok || domain != s.cfg.ServerName || !masadmin.ValidMXID(localpart, s.cfg.ServerName) {
-		return errors.New("janitor: invalid local lifecycle MXID")
-	}
-	user, ok := users[localpart]
-	if !ok {
-		return errors.New("MAS identity is absent; Synapse deactivation is unresolved; Cashier will reconcile its native state")
-	}
-	if user.DeactivatedAt == nil {
-		if err := remover.DeactivateUser(ctx, user.ID); errors.Is(err, masadmin.ErrUserNotFound) {
-			return errors.New("MAS identity disappeared during deactivation; Synapse deactivation is unresolved; Cashier will reconcile its native state")
-		} else if err != nil {
-			return httpdiag.WrapCause("janitor: deactivate MAS account", err)
-		}
-	}
-	return nil
+func isLockableUserType(userType string) bool {
+	return userType == "" || userType == team.UserTypeFree || userType == team.BillingLockedUserType
 }
 
 func (s *Sweeper) mxid(username string) string {
@@ -116,10 +187,8 @@ func (s *Sweeper) mxid(username string) string {
 	return fmt.Sprintf("@%s:%s", username, s.cfg.ServerName)
 }
 
-// The daily schedule owns delivery. Every run reports all accounts created in the
-// last 24 hours, including accounts without any email address.
 func (s *Sweeper) sweepDigest(ctx context.Context, users []masadmin.User) error {
-	now := time.Now()
+	now := s.now()
 	var candidates []masadmin.User
 	for _, user := range users {
 		if !user.CreatedAt.Before(now.Add(-24*time.Hour)) && !user.CreatedAt.After(now) {

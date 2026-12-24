@@ -619,3 +619,37 @@ func TestValidMXIDBoundsTheCompleteIdentity(t *testing.T) {
 		t.Fatal("ValidMXID accepted an empty server name")
 	}
 }
+
+func TestGetUserByUsernameLockAndUnlock(t *testing.T) {
+	const ulid = "01J00000000000000000000099"
+	locked := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/oauth2/token":
+			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":300}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/admin/v1/users/by-username/alice":
+			_, _ = w.Write([]byte(`{"data":{"id":"` + ulid + `","attributes":{"username":"alice","created_at":"2026-12-01T00:00:00Z","locked_at":null}}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/v1/users/"+ulid+"/lock":
+			locked = true
+			_, _ = w.Write([]byte(`{"data":{"id":"` + ulid + `","attributes":{"username":"alice","created_at":"2026-12-01T00:00:00Z","locked_at":"2026-12-24T00:00:00Z"}}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/v1/users/"+ulid+"/unlock":
+			locked = false
+			_, _ = w.Write([]byte(`{"data":{"id":"` + ulid + `","attributes":{"username":"alice","created_at":"2026-12-01T00:00:00Z","locked_at":null}}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "01J00000000000000000000000", "secret")
+	user, err := c.GetUserByUsername(context.Background(), "alice")
+	if err != nil || user.ID != ulid || user.Username != "alice" {
+		t.Fatalf("GetUserByUsername = %+v, %v", user, err)
+	}
+	if err := c.LockUser(context.Background(), ulid); err != nil || !locked {
+		t.Fatalf("LockUser err=%v locked=%v", err, locked)
+	}
+	if err := c.UnlockUser(context.Background(), ulid); err != nil || locked {
+		t.Fatalf("UnlockUser err=%v locked=%v", err, locked)
+	}
+}

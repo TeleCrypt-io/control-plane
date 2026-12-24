@@ -1,7 +1,8 @@
 """TeleCrypt capability policy for pinned, unmodified upstream Synapse.
 
-Cashier owns entitlements and accounting; Synapse owns events and media metadata.
-Client deletion is synchronous and owner authenticated.
+Enforces paid plan tiers from Synapse user_type, mutual-consent team membership
+from Matrix global account_data, live team upload quotas against Synapse's native
+media store, mandatory room encryption, and synchronous owner-only media deletion.
 """
 
 from __future__ import annotations
@@ -11,21 +12,43 @@ import os
 import re
 import shutil
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from synapse.api.errors import Codes, SynapseError
-from synapse.util.async_helpers import Linearizer
-from synapse.module_api import ModuleApi, NOT_SPAM, make_deferred_yieldable
-from twisted.internet import threads
 from synapse.http.server import DirectServeJsonResource
+from synapse.module_api import ModuleApi, NOT_SPAM, make_deferred_yieldable
+from synapse.types import UserID
+from synapse.util.async_helpers import Linearizer
+from twisted.internet import threads
 
 logger = logging.getLogger(__name__)
 
-PAID = "paid"
+GB = 1_000_000_000
+TB = 1_000 * GB
+
+
+@dataclass(frozen=True)
+class PlanTier:
+    user_type: str
+    seat_limit: int
+    storage_bytes: int
+
+
+PAID_TIERS: Mapping[str, PlanTier] = {
+    "team": PlanTier("team", 3, 5 * GB),
+    "business": PlanTier("business", 10, 25 * GB),
+    "business_plus": PlanTier("business_plus", 25, 100 * GB),
+    "max": PlanTier("max", 100, TB),
+}
+
+TEAM_ACCOUNT_DATA_TYPE = "io.telecrypt.team"
+
 # MatrixRTC uses state membership plus these SDK timeline signals.
 PERMITTED_TIMELINE_EVENTS = frozenset((
-    "m.room.encrypted", "m.room.redaction",
+    "m.room.encrypted",
+    "m.room.redaction",
     "io.element.call.encryption_keys",
     "org.matrix.msc4075.call.notify",
     "org.matrix.msc4075.rtc.notification",
@@ -43,11 +66,11 @@ OWNER_MEDIA_PATH = "/_telecrypt/media"
 
 _DENIAL_MESSAGE = (
     "TeleCrypt requires encrypted conversations. "
-    "Use an encrypted room or open Plan if this account is suspended."
+    "Use an encrypted room or open Plan if this account is restricted."
 )
 _STORAGE_DENIAL_MESSAGE = (
-    "Storage rooms require an active paid capability with uploads enabled. "
-    "Open Plan to restore uploads."
+    "Storage vaults require an active paid plan or mutual team membership. "
+    "Open Plan to manage your subscription or team."
 )
 
 
@@ -77,12 +100,12 @@ def _local_media_id(value: Any) -> bool:
 
 
 class TcController:
-    """Apply local entitlement state through stock Synapse callbacks."""
+    """Apply TeleCrypt tier, mutual-consent team, quota, and encryption policy in stock Synapse."""
 
     def __init__(self, config: dict[str, Any], api: ModuleApi) -> None:
         self._api = api
-        # These pinned internals are necessary: stock ModuleApi has no committed-media
-        # lookup/deletion API. The module is tested against the exact upstream image.
+        # Pinned internals: stock ModuleApi has no committed-media byte-sum or deletion API.
+        self._hs = api._hs
         self._store = api._hs.get_datastores().main
         self._clock = api._hs.get_clock()
         api.register_web_resource(OWNER_MEDIA_PATH, OwnerMediaResource(self))
@@ -97,23 +120,125 @@ class TcController:
             check_event_allowed=self.check_event_allowed,
         )
 
+    def _is_local_mxid(self, value: Any) -> bool:
+        if not isinstance(value, str) or not value.startswith("@") or len(value) > 255:
+            return False
+        try:
+            uid = UserID.from_string(value)
+        except Exception:
+            return False
+        return bool(self._hs.is_mine(uid))
+
     async def _get_user_type(self, user_id: str) -> str | None:
         try:
             info = await self._api.get_userinfo_by_id(user_id)
         except Exception:
-            logger.error("tc_controller: native entitlement lookup failed")
+            logger.error("tc_controller: native user_type lookup failed")
+            return None
+        if info is None:
             return None
         return getattr(info, "user_type", None)
 
+    async def _get_team_data(self, user_id: str) -> Mapping[str, Any] | None:
+        try:
+            data = await self._api.account_data_manager.get_global(user_id, TEAM_ACCOUNT_DATA_TYPE)
+        except Exception:
+            logger.error("tc_controller: global account_data lookup failed")
+            return None
+        return data if isinstance(data, Mapping) else None
+
+    def _honored_owner_slots(self, owner_data: Mapping[str, Any] | None, owner_id: str, tier: PlanTier) -> list[str]:
+        if owner_data is None or tier.seat_limit <= 1:
+            return []
+        raw_members = owner_data.get("members")
+        if not isinstance(raw_members, (list, tuple)):
+            return []
+        max_members = tier.seat_limit - 1
+        slots: list[str] = []
+        seen: set[str] = set()
+        for entry in raw_members:
+            if not self._is_local_mxid(entry) or entry == owner_id or entry in seen:
+                continue
+            seen.add(entry)
+            slots.append(entry)
+            if len(slots) == max_members:
+                break
+        return slots
+
+    async def _resolve_team(self, user_id: str) -> tuple[str, PlanTier, list[str]] | None:
+        """Resolve (owner_id, tier, mutual_team_members) for user_id, or None if unpaid."""
+        if not self._is_local_mxid(user_id):
+            return None
+        user_type = await self._get_user_type(user_id)
+        owner_id: str
+        tier: PlanTier | None = PAID_TIERS.get(user_type or "")
+        if tier is not None:
+            owner_id = user_id
+        else:
+            member_data = await self._get_team_data(user_id)
+            claimed_owner = member_data.get("owner") if member_data else None
+            if not self._is_local_mxid(claimed_owner) or claimed_owner == user_id:
+                return None
+            owner_type = await self._get_user_type(claimed_owner)
+            tier = PAID_TIERS.get(owner_type or "")
+            if tier is None:
+                return None
+            owner_id = claimed_owner
+
+        owner_data = await self._get_team_data(owner_id)
+        slots = self._honored_owner_slots(owner_data, owner_id, tier)
+        if user_id != owner_id and user_id not in slots:
+            return None
+
+        # Only members who mutually name owner_id belong to the team and share its quota.
+        members = [owner_id]
+        for candidate in slots:
+            if candidate == user_id:
+                members.append(candidate)
+                continue
+            candidate_data = await self._get_team_data(candidate)
+            if candidate_data and candidate_data.get("owner") == owner_id:
+                members.append(candidate)
+        return owner_id, tier, members
+
+    async def _team_storage_bytes(self, member_ids: list[str]) -> int | None:
+        if not member_ids:
+            return 0
+        placeholders = ", ".join("?" for _ in member_ids)
+        sql = (
+            "SELECT COALESCE(SUM(media_length), 0) "
+            f"FROM local_media_repository WHERE user_id IN ({placeholders})"
+        )
+
+        def _sum_txn(txn: Any) -> int:
+            txn.execute(sql, tuple(member_ids))
+            row = txn.fetchone()
+            return int(row[0]) if row and row[0] is not None else 0
+
+        try:
+            return await self._store.db_pool.runInteraction("tc_team_media_usage", _sum_txn)
+        except Exception:
+            logger.error("tc_controller: live team media usage query failed")
+            return None
+
     async def is_user_allowed_to_upload_media_of_size(self, user_id: str, size: int) -> bool:
-        return await self._get_user_type(user_id) == PAID
+        if size < 0:
+            return False
+        resolved = await self._resolve_team(user_id)
+        if resolved is None:
+            return False
+        _, tier, members = resolved
+        used = await self._team_storage_bytes(members)
+        if used is None:
+            return False
+        return (used + size) <= tier.storage_bytes
 
     async def user_may_create_room(self, user_id: str, room_config: dict[str, Any]) -> Any:
         initial_state = room_config.get("initial_state", [])
         if not isinstance(initial_state, list):
             initial_state = []
         if any(_is_vault_event(event) for event in initial_state):
-            if await self._get_user_type(user_id) != PAID:
+            if await self._resolve_team(user_id) is None:
                 return Codes.FORBIDDEN, {"error": _STORAGE_DENIAL_MESSAGE, "org.telecrypt.reason": "paid_storage_required"}
         if not any(
             _event_type(event) == "m.room.encryption"
@@ -125,7 +250,7 @@ class TcController:
         return NOT_SPAM
 
     async def check_event_allowed(self, event: Any, state_events: Any) -> tuple[bool, None]:
-        if _is_vault_event(event) and await self._get_user_type(event.sender) != PAID:
+        if _is_vault_event(event) and await self._resolve_team(event.sender) is None:
             return False, None
         return True, None
 
@@ -138,9 +263,8 @@ class TcController:
         return NOT_SPAM
 
     async def _delete_media(self, media_id: str) -> None:
-        repo = self._api._hs.get_media_repository()
-        # Pinned Synapse mixes blocking disk I/O with async metadata cleanup.
-        # Complete and verify every physical operation before removing ownership.
+        repo = self._hs.get_media_repository()
+
         def delete_files() -> None:
             root = Path(repo.primary_base_path) / "local_content"
             root.stat()  # An offline media tree is not successful deletion.
@@ -166,8 +290,6 @@ class TcController:
             await make_deferred_yieldable(threads.deferToThread(delete_files))
         except OSError:
             raise SynapseError(503, "Physical media deletion incomplete; retry", Codes.UNKNOWN) from None
-        # Ordinary owned media has no URL-cache or remote-cache metadata. The
-        # native operation deletes local ownership and thumbnails in one transaction.
         try:
             await self._store.delete_url_cache_media((media_id,))
         except Exception:

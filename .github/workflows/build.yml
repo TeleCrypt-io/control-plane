@@ -12,6 +12,7 @@ permissions:
 env:
   HARNESS_SECRET_FREE_EVIDENCE: "1"
   GO_VERSION: "1.27.4"
+  NODE_VERSION: "24.22.1"
   SYNAPSE_VERSION: "1.166.0"
   SYNAPSE_IMAGE: "ghcr.io/element-hq/synapse:v1.166.0@sha256:a307142714681c1e136c100273019f7e9cbf51068e243674b955f2718b3e1b26"
 
@@ -42,6 +43,9 @@ jobs:
       - uses: actions/setup-go@v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
+      - uses: actions/setup-node@v6.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
       - name: Require exact tool versions
         run: |
           set -euo pipefail
@@ -120,9 +124,9 @@ jobs:
             org.opencontainers.image.version=${{ env.RELEASE_TAG }}
             org.opencontainers.image.licenses=BUSL-1.1
             org.opencontainers.image.title=TeleCrypt Controlplane
-            org.opencontainers.image.description=TeleCrypt Janitor and Plan services
+            org.opencontainers.image.description=TeleCrypt Cashier and Janitor services
             org.opencontainers.image.vendor=TeleCrypt.io
-            io.telecrypt.config-contract=1
+            io.telecrypt.config-contract=2
             org.telecrypt.controlplane.release=${{ env.RELEASE_TAG }}
             org.telecrypt.tc-controller.release=${{ env.RELEASE_TAG }}
       - name: Smoke-test published image
@@ -139,9 +143,9 @@ jobs:
             "org.opencontainers.image.version=$RELEASE_TAG" \
             "org.opencontainers.image.licenses=BUSL-1.1" \
             "org.opencontainers.image.title=TeleCrypt Controlplane" \
-            "org.opencontainers.image.description=TeleCrypt Janitor and Plan services" \
+            "org.opencontainers.image.description=TeleCrypt Cashier and Janitor services" \
             "org.opencontainers.image.vendor=TeleCrypt.io" \
-            "io.telecrypt.config-contract=1" \
+            "io.telecrypt.config-contract=2" \
             "org.telecrypt.controlplane.release=$RELEASE_TAG" \
             "org.telecrypt.tc-controller.release=$RELEASE_TAG"; do
             key="${expected%%=*}"
@@ -150,25 +154,29 @@ jobs:
           done
           [[ "$(docker image inspect --format '{{.Config.User}}' "$IMAGE_REF")" == "991:991" ]]
           [[ "$(docker image inspect --format '{{json .Config.Entrypoint}}' "$IMAGE_REF")" == "null" ]]
-          [[ "$(docker image inspect --format '{{json .Config.Cmd}}' "$IMAGE_REF")" == '["/plan"]' ]]
+          [[ "$(docker image inspect --format '{{json .Config.Cmd}}' "$IMAGE_REF")" == '["/cashier"]' ]]
           published_digest="$(docker buildx imagetools inspect "$IMAGE_REF" --format '{{.Manifest.Digest}}')"
           [[ "$published_digest" == "$BUILD_DIGEST" ]]
-          plan_name=controlplane-plan-smoke
-          cleanup() { docker rm -f "$plan_name" >/dev/null 2>&1 || true; }
+          cashier_name=controlplane-cashier-smoke
+          cleanup() { docker rm -f "$cashier_name" >/dev/null 2>&1 || true; }
           trap cleanup EXIT
-          docker run --detach --network none --tmpfs /run/plan:rw,mode=0777 --name "$plan_name" \
-          --env SERVER_NAME=example.invalid --env BILLING_ENVIRONMENT=test \
-          --env MAS_OIDC_CLIENT_ID=01J00000000000000000000000 \
-          --env MAS_OIDC_CLIENT_SECRET=smoke-secret \
-          --env PLAN_BILLING_PORTAL_URL=https://portal.example.invalid/login \
-          "$IMAGE_REF" /plan
+          smoke_secret="whsec_$(printf '%s' '0123456789abcdef0123456789abcdef' | base64 -w0)"
+          docker run --detach --network none --name "$cashier_name" \
+            --env SERVER_NAME=example.invalid --env BILLING_ENVIRONMENT=test \
+            --env SYNAPSE_ADMIN_URL=http://127.0.0.1:8008 --env SYNAPSE_ADMIN_TOKEN=smoke-synapse-token \
+            --env MAS_ADMIN_URL=http://127.0.0.1:8081 \
+            --env MAS_ADMIN_CLIENT_ID=01J00000000000000000000000 --env MAS_ADMIN_CLIENT_SECRET=smoke-mas-secret \
+            --env DODO_API_KEY=smoke-dodo-key --env DODO_WEBHOOK_SECRET="$smoke_secret" \
+            --env DODO_PRODUCT_ID_TEAM=pdt_team --env DODO_PRODUCT_ID_BUSINESS=pdt_business \
+            --env DODO_PRODUCT_ID_BUSINESS_PLUS=pdt_business_plus --env DODO_PRODUCT_ID_MAX=pdt_max \
+            "$IMAGE_REF" /cashier
           healthy=false
           for _ in $(seq 1 30); do
-            if docker exec "$plan_name" /plan healthcheck; then healthy=true; break; fi
+            if docker exec "$cashier_name" /cashier healthcheck; then healthy=true; break; fi
             sleep 1
           done
           if [[ "$healthy" != true ]]; then
-            docker logs "$plan_name"
+            docker logs "$cashier_name"
             exit 1
           fi
       - uses: actions/attest@v4.2.2

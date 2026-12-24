@@ -1,0 +1,81 @@
+name: deploy-plan-pages
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_name:
+        description: "TeleCrypt server domain (default: telecrypt.io)"
+        required: true
+        default: "telecrypt.io"
+      billing_environment:
+        description: "Billing environment (test or live)"
+        required: true
+        default: "test"
+      custom_domain:
+        description: "GitHub Pages custom domain CNAME"
+        required: true
+        default: "plan.telecrypt.io"
+      dodo_portal_url:
+        description: "Static Dodo Customer Portal URL"
+        required: true
+      dodo_product_id_team:
+        description: "Dodo product ID for Team"
+        required: true
+      dodo_product_id_business:
+        description: "Dodo product ID for Business"
+        required: true
+      dodo_product_id_business_plus:
+        description: "Dodo product ID for Business+"
+        required: true
+      dodo_product_id_max:
+        description: "Dodo product ID for Max"
+        required: true
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6.0.0
+        with:
+          node-version: "24.22.1"
+      - name: Build static Plan Web
+        working-directory: plan-web
+        env:
+          VITE_SERVER_NAME: ${{ inputs.server_name }}
+          VITE_BILLING_ENVIRONMENT: ${{ inputs.billing_environment }}
+          VITE_DODO_PORTAL_URL: ${{ inputs.dodo_portal_url }}
+          VITE_DODO_PRODUCT_ID_TEAM: ${{ inputs.dodo_product_id_team }}
+          VITE_DODO_PRODUCT_ID_BUSINESS: ${{ inputs.dodo_product_id_business }}
+          VITE_DODO_PRODUCT_ID_BUSINESS_PLUS: ${{ inputs.dodo_product_id_business_plus }}
+          VITE_DODO_PRODUCT_ID_MAX: ${{ inputs.dodo_product_id_max }}
+        run: |
+          npm ci
+          npm test
+          npm run build
+          printf '%s\n' "${{ inputs.custom_domain }}" > dist/CNAME
+          touch dist/.nojekyll
+      - uses: actions/upload-pages-artifact@v4.0.0
+        with:
+          path: plan-web/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4.0.5

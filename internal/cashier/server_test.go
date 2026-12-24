@@ -1,0 +1,336 @@
+package cashier
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	standardwebhooks "github.com/standard-webhooks/standard-webhooks/libraries/go"
+
+	"github.com/TeleCrypt-io/controlplane/internal/config"
+	"github.com/TeleCrypt-io/controlplane/internal/masadmin"
+	"github.com/TeleCrypt-io/controlplane/internal/synapseadmin"
+	"github.com/TeleCrypt-io/controlplane/internal/team"
+)
+
+type fakeDodo struct {
+	subs     map[string]DodoSubscription
+	payments map[string]DodoPayment
+}
+
+func (f *fakeDodo) GetSubscription(_ context.Context, id string) (DodoSubscription, error) {
+	sub, ok := f.subs[id]
+	if !ok {
+		return DodoSubscription{}, ErrDodoNotFound
+	}
+	return sub, nil
+}
+
+func (f *fakeDodo) GetPayment(_ context.Context, id string) (DodoPayment, error) {
+	p, ok := f.payments[id]
+	if !ok {
+		return DodoPayment{}, ErrDodoNotFound
+	}
+	return p, nil
+}
+
+type fakeSynapse struct {
+	users       map[string]synapseadmin.User
+	accountData map[string]map[string]map[string]any
+}
+
+func (f *fakeSynapse) ReadUser(_ context.Context, mxid string) (synapseadmin.User, error) {
+	u, ok := f.users[mxid]
+	if !ok {
+		return synapseadmin.User{}, synapseadmin.ErrUserNotFound
+	}
+	return u, nil
+}
+
+func (f *fakeSynapse) SetUserType(_ context.Context, mxid, userType string) error {
+	u, ok := f.users[mxid]
+	if !ok {
+		return synapseadmin.ErrUserNotFound
+	}
+	u.UserType = userType
+	f.users[mxid] = u
+	return nil
+}
+
+func (f *fakeSynapse) ReadGlobalAccountData(_ context.Context, mxid, dataType string) (map[string]any, error) {
+	if _, ok := f.users[mxid]; !ok {
+		return nil, synapseadmin.ErrUserNotFound
+	}
+	if f.accountData[mxid] == nil {
+		return nil, nil
+	}
+	return f.accountData[mxid][dataType], nil
+}
+
+func (f *fakeSynapse) UserByExternalID(_ context.Context, provider, externalID string) (string, bool, error) {
+	for mxid, u := range f.users {
+		for _, ext := range u.ExternalIDs {
+			if ext.AuthProvider == provider && ext.ExternalID == externalID {
+				return mxid, true, nil
+			}
+		}
+	}
+	return "", false, nil
+}
+
+func (f *fakeSynapse) BindExternalID(_ context.Context, mxid, provider, externalID string) error {
+	if existing, found, _ := f.UserByExternalID(context.Background(), provider, externalID); found && existing != mxid {
+		return synapseadmin.ErrExternalIDConflict
+	}
+	u := f.users[mxid]
+	u.ExternalIDs = append(u.ExternalIDs, synapseadmin.ExternalID{AuthProvider: provider, ExternalID: externalID})
+	f.users[mxid] = u
+	return nil
+}
+
+type fakeMAS struct {
+	users    map[string]masadmin.User
+	unlocked []string
+}
+
+func (f *fakeMAS) GetUserByUsername(_ context.Context, username string) (masadmin.User, error) {
+	u, ok := f.users[username]
+	if !ok {
+		return masadmin.User{}, masadmin.ErrUserNotFound
+	}
+	return u, nil
+}
+
+func (f *fakeMAS) UnlockUser(_ context.Context, userID string) error {
+	f.unlocked = append(f.unlocked, userID)
+	for k, u := range f.users {
+		if u.ID == userID {
+			u.LockedAt = nil
+			f.users[k] = u
+		}
+	}
+	return nil
+}
+
+func testSecret() string {
+	return "whsec_" + base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+}
+
+func testConfig() *config.CashierConfig {
+	return &config.CashierConfig{
+		ListenAddr:                "127.0.0.1:9011",
+		ServerName:                "stage.telecrypt.io",
+		BillingEnvironment:        "test",
+		DodoWebhookSecret:         testSecret(),
+		DodoProductIDTeam:         "pdt_team",
+		DodoProductIDBusiness:     "pdt_business",
+		DodoProductIDBusinessPlus: "pdt_business_plus",
+		DodoProductIDMax:          "pdt_max",
+		ProtectedMXIDs:            []string{"@cashier-admin:stage.telecrypt.io"},
+	}
+}
+
+func signedWebhook(t *testing.T, secret, msgID string, payload any) *http.Request {
+	t.Helper()
+	body, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wh, err := standardwebhooks.NewWebhook(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Now()
+	sig, err := wh.Sign(msgID, ts, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, config.DodoWebhookPath, bytes.NewReader(body))
+	req.Header.Set(standardwebhooks.HeaderWebhookID, msgID)
+	req.Header.Set(standardwebhooks.HeaderWebhookTimestamp, time.Now().Format(time.RFC3339))
+	req.Header.Set("webhook-timestamp", sigTimestamp(ts))
+	req.Header.Set(standardwebhooks.HeaderWebhookSignature, sig)
+	return req
+}
+
+func sigTimestamp(ts time.Time) string {
+	return json.Number(ts.UTC().Format("2006")).String()[:0] + intToDecimal(ts.Unix())
+}
+
+func intToDecimal(v int64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+func TestWebhookSignatureRejectionAndHealth(t *testing.T) {
+	srv, err := NewServer(testConfig(), &fakeDodo{}, &fakeSynapse{}, &fakeMAS{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/health = %d", rec.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, config.DodoWebhookPath, bytes.NewReader([]byte(`{"type":"subscription.active","data":{"subscription_id":"sub_1"}}`)))
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unsigned webhook = %d, want 400", rec.Code)
+	}
+}
+
+func TestCheckoutReferenceBindingSpoofRejectionAndLifecycle(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	alice := "@alice:stage.telecrypt.io"
+	syn := &fakeSynapse{
+		users: map[string]synapseadmin.User{
+			alice: {MXID: alice, UserType: team.UserTypeFree},
+		},
+		accountData: map[string]map[string]map[string]any{
+			alice: {
+				team.CheckoutAccountDataType: {
+					"ref":        "valid-secret-ref-0123456789abcdef",
+					"product_id": "pdt_team",
+					"created_at": now.Add(-5 * time.Minute).Format(time.RFC3339),
+				},
+			},
+		},
+	}
+	dodo := &fakeDodo{
+		subs: map[string]DodoSubscription{
+			"sub_spoof": {
+				SubscriptionID: "sub_spoof",
+				ProductID:      "pdt_team",
+				Status:         "active",
+				Metadata:       map[string]any{"user": alice, "checkout_ref": "wrong-ref-0123456789"},
+			},
+			"sub_real": {
+				SubscriptionID: "sub_real",
+				ProductID:      "pdt_team",
+				Status:         "active",
+				Metadata:       map[string]any{"user": alice, "checkout_ref": "valid-secret-ref-0123456789abcdef"},
+			},
+		},
+		payments: map[string]DodoPayment{
+			"pay_1": {PaymentID: "pay_1", SubscriptionID: "sub_real", Status: "succeeded"},
+		},
+	}
+	mas := &fakeMAS{users: map[string]masadmin.User{}}
+	cfg := testConfig()
+	srv, _ := NewServer(cfg, dodo, syn, mas)
+	srv.now = func() time.Time { return now }
+
+	// 1. Spoofed checkout reference must NOT bind or upgrade Alice.
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_spoof", map[string]any{
+		"type": "subscription.active",
+		"data": map[string]any{"subscription_id": "sub_spoof"},
+	}))
+	if rec.Code != http.StatusOK || syn.users[alice].UserType != team.UserTypeFree {
+		t.Fatalf("spoof altered state: code=%d user=%+v", rec.Code, syn.users[alice])
+	}
+
+	// 2. Matching checkout reference binds external_id permanently and upgrades Alice to team.
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_bind", map[string]any{
+		"type": "subscription.active",
+		"data": map[string]any{"subscription_id": "sub_real"},
+	}))
+	if rec.Code != http.StatusOK || syn.users[alice].UserType != team.UserTypeTeam || len(syn.users[alice].ExternalIDs) != 1 {
+		t.Fatalf("bind failed: code=%d user=%+v", rec.Code, syn.users[alice])
+	}
+
+	// 3. Plan upgrade works through permanent binding even after checkout reference is wiped.
+	delete(syn.accountData[alice], team.CheckoutAccountDataType)
+	dodo.subs["sub_real"] = DodoSubscription{SubscriptionID: "sub_real", ProductID: "pdt_business", Status: "active"}
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_upgrade", map[string]any{
+		"type": "subscription.plan_changed",
+		"data": map[string]any{"subscription_id": "sub_real"},
+	}))
+	if rec.Code != http.StatusOK || syn.users[alice].UserType != team.UserTypeBusiness {
+		t.Fatalf("upgrade failed: code=%d user=%+v", rec.Code, syn.users[alice])
+	}
+
+	// 4. Refund resolves subscription via Dodo payment lookup and resets Alice straight to free.
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_refund", map[string]any{
+		"type": "refund.succeeded",
+		"data": map[string]any{"payment_id": "pay_1"},
+	}))
+	if rec.Code != http.StatusOK || syn.users[alice].UserType != team.UserTypeFree {
+		t.Fatalf("refund failed: code=%d user=%+v", rec.Code, syn.users[alice])
+	}
+}
+
+func TestInstantMASUnlockOnlyForBillingLockedAndDelayedCancelSafety(t *testing.T) {
+	lockedAt := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	alice := "@alice:stage.telecrypt.io"
+	bob := "@bob:stage.telecrypt.io"
+	syn := &fakeSynapse{
+		users: map[string]synapseadmin.User{
+			alice: {
+				MXID:        alice,
+				UserType:    team.BillingLockedUserType,
+				ExternalIDs: []synapseadmin.ExternalID{{AuthProvider: team.DodoExternalProvider, ExternalID: "sub_alice_old"}, {AuthProvider: team.DodoExternalProvider, ExternalID: "sub_alice_new"}},
+			},
+			bob: {
+				MXID:        bob,
+				UserType:    team.UserTypeFree, // operator-locked in MAS, NOT billing_locked!
+				ExternalIDs: []synapseadmin.ExternalID{{AuthProvider: team.DodoExternalProvider, ExternalID: "sub_bob"}},
+			},
+		},
+	}
+	dodo := &fakeDodo{
+		subs: map[string]DodoSubscription{
+			"sub_alice_old": {SubscriptionID: "sub_alice_old", ProductID: "pdt_team", Status: "cancelled"},
+			"sub_alice_new": {SubscriptionID: "sub_alice_new", ProductID: "pdt_max", Status: "active"},
+			"sub_bob":       {SubscriptionID: "sub_bob", ProductID: "pdt_team", Status: "active"},
+		},
+	}
+	mas := &fakeMAS{
+		users: map[string]masadmin.User{
+			"alice": {ID: "01J00000000000000000000001", Username: "alice", CreatedAt: lockedAt.Add(-72 * time.Hour), LockedAt: &lockedAt},
+			"bob":   {ID: "01J00000000000000000000002", Username: "bob", CreatedAt: lockedAt.Add(-72 * time.Hour), LockedAt: &lockedAt},
+		},
+	}
+	cfg := testConfig()
+	srv, _ := NewServer(cfg, dodo, syn, mas)
+
+	// Billing-locked Alice recovers -> upgrades to max AND unlocks MAS immediately.
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_recover", map[string]any{
+		"type": "subscription.active",
+		"data": map[string]any{"subscription_id": "sub_alice_new"},
+	}))
+	if rec.Code != http.StatusOK || syn.users[alice].UserType != team.UserTypeMax || len(mas.unlocked) != 1 || mas.unlocked[0] != "01J00000000000000000000001" {
+		t.Fatalf("billing_locked recovery failed: code=%d user=%+v unlocked=%v", rec.Code, syn.users[alice], mas.unlocked)
+	}
+
+	// Delayed cancellation from sub_alice_old must NOT downgrade Alice while sub_alice_new is active.
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_old_cancel", map[string]any{
+		"type": "subscription.cancelled",
+		"data": map[string]any{"subscription_id": "sub_alice_old"},
+	}))
+	if rec.Code != http.StatusOK || syn.users[alice].UserType != team.UserTypeMax {
+		t.Fatalf("delayed cancel downgraded active replacement: code=%d user=%+v", rec.Code, syn.users[alice])
+	}
+
+	// Operator-locked Bob receives payment webhook -> NEVER unlocks Bob in MAS!
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_bob", map[string]any{
+		"type": "subscription.active",
+		"data": map[string]any{"subscription_id": "sub_bob"},
+	}))
+	if rec.Code != http.StatusOK || len(mas.unlocked) != 1 {
+		t.Fatalf("operator MAS lock was unexpectedly unlocked: unlocked=%v", mas.unlocked)
+	}
+}

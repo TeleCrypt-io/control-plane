@@ -2,123 +2,119 @@ package janitor
 
 import (
 	"context"
-	"errors"
-	"github.com/TeleCrypt-io/controlplane/internal/masadmin"
-	"strings"
 	"testing"
 	"time"
+
+	"github.com/TeleCrypt-io/controlplane/internal/masadmin"
+	"github.com/TeleCrypt-io/controlplane/internal/synapseadmin"
+	"github.com/TeleCrypt-io/controlplane/internal/team"
 )
 
 type fakeMAS struct {
-	users []masadmin.User
-	calls int
-	fail  bool
+	users       []masadmin.User
+	locked      []string
+	deactivated []string
 }
 
-func (m *fakeMAS) ListUsers(context.Context) ([]masadmin.User, error) { return m.users, nil }
-func (m *fakeMAS) DeactivateUser(_ context.Context, id string) error {
-	m.calls++
-	if m.fail {
-		return errors.New("deactivation failed")
-	}
-	for i := range m.users {
-		if m.users[i].ID == id {
-			now := time.Now()
-			m.users[i].DeactivatedAt = &now
-		}
-	}
+func (f *fakeMAS) ListUsers(context.Context) ([]masadmin.User, error) { return f.users, nil }
+func (f *fakeMAS) LockUser(_ context.Context, id string) error {
+	f.locked = append(f.locked, id)
+	return nil
+}
+func (f *fakeMAS) DeactivateUser(_ context.Context, id string) error {
+	f.deactivated = append(f.deactivated, id)
 	return nil
 }
 
-type fakeCashier struct {
-	actions []LifecycleAction
-	calls   int
-	fail    bool
+type fakeSynapse struct {
+	users       map[string]synapseadmin.User
+	accountData map[string]map[string]map[string]any
+	deleted     []string
 }
 
-func (c *fakeCashier) LifecycleActions(context.Context) ([]LifecycleAction, error) {
-	return c.actions, nil
+func (f *fakeSynapse) ReadUser(_ context.Context, mxid string) (synapseadmin.User, error) {
+	u, ok := f.users[mxid]
+	if !ok {
+		return synapseadmin.User{}, synapseadmin.ErrUserNotFound
+	}
+	return u, nil
+}
+func (f *fakeSynapse) SetUserType(_ context.Context, mxid, userType string) error {
+	u := f.users[mxid]
+	u.UserType = userType
+	f.users[mxid] = u
+	return nil
+}
+func (f *fakeSynapse) ReadGlobalAccountData(_ context.Context, mxid, dataType string) (map[string]any, error) {
+	if f.accountData[mxid] == nil {
+		return nil, nil
+	}
+	return f.accountData[mxid][dataType], nil
+}
+func (f *fakeSynapse) DeleteAllMedia(_ context.Context, mxid string) error {
+	f.deleted = append(f.deleted, mxid)
+	return nil
 }
 
 type fakeMailer struct {
-	subject, body string
-	calls         int
-	fail          bool
+	sent int
 }
 
-func (m *fakeMailer) Send(_ context.Context, _ string, subject, body string) error {
-	m.calls++
-	if m.fail {
-		return errors.New("mail failed")
-	}
-	m.subject = subject
-	m.body = body
+func (f *fakeMailer) Send(_ context.Context, _, _, _ string) error {
+	f.sent++
 	return nil
 }
 
-func TestRemovalRetriesDeactivationWithoutWritingCashier(t *testing.T) {
-	mas := &fakeMAS{users: []masadmin.User{{ID: "01J00000000000000000000001", Username: "expired", CreatedAt: time.Now()}}, fail: true}
-	cashier := &fakeCashier{actions: []LifecycleAction{{MXID: "@expired:test", Action: "finish_removal"}}}
-	sweeper := NewLifecycleSweeper(mas, cashier, &fakeMailer{}, Config{ServerName: "test"})
-	if sweeper.Sweep(context.Background()) == nil {
-		t.Fatal("deactivation failure hidden")
+func TestSweepLifecycleAndOperatorLockProtection(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	oldLock := now.Add(-91 * 24 * time.Hour)
+	mas := &fakeMAS{
+		users: []masadmin.User{
+			{ID: "01J00000000000000000000001", Username: "owner", CreatedAt: now.Add(-100 * time.Hour)},
+			{ID: "01J00000000000000000000002", Username: "member", CreatedAt: now.Add(-100 * time.Hour)},
+			{ID: "01J00000000000000000000003", Username: "unpaid", CreatedAt: now.Add(-49 * time.Hour)},
+			{ID: "01J00000000000000000000004", Username: "fresh", CreatedAt: now.Add(-2 * time.Hour)},
+			{ID: "01J00000000000000000000005", Username: "expired", CreatedAt: now.Add(-120 * 24 * time.Hour), LockedAt: &oldLock},
+			{ID: "01J00000000000000000000006", Username: "oplocked", CreatedAt: now.Add(-120 * 24 * time.Hour), LockedAt: &oldLock},
+		},
 	}
-	mas.fail = false
-	for range 2 {
-		if err := sweeper.Sweep(context.Background()); err != nil {
-			t.Fatal(err)
-		}
+	syn := &fakeSynapse{
+		users: map[string]synapseadmin.User{
+			"@owner:stage.telecrypt.io":    {MXID: "@owner:stage.telecrypt.io", UserType: team.UserTypeTeam},
+			"@member:stage.telecrypt.io":   {MXID: "@member:stage.telecrypt.io", UserType: team.UserTypeFree},
+			"@unpaid:stage.telecrypt.io":   {MXID: "@unpaid:stage.telecrypt.io", UserType: team.UserTypeFree},
+			"@fresh:stage.telecrypt.io":    {MXID: "@fresh:stage.telecrypt.io", UserType: team.UserTypeFree},
+			"@expired:stage.telecrypt.io":  {MXID: "@expired:stage.telecrypt.io", UserType: team.BillingLockedUserType},
+			"@oplocked:stage.telecrypt.io": {MXID: "@oplocked:stage.telecrypt.io", UserType: team.UserTypeFree},
+		},
+		accountData: map[string]map[string]map[string]any{
+			"@owner:stage.telecrypt.io":  {team.AccountDataType: {"members": []any{"@member:stage.telecrypt.io"}}},
+			"@member:stage.telecrypt.io": {team.AccountDataType: {"owner": "@owner:stage.telecrypt.io"}},
+		},
 	}
-	if mas.calls != 2 || len(cashier.actions) != 1 {
-		t.Fatal("deactivation retry or read-only Cashier contract broken")
-	}
-}
-func TestDigestCountsAllRecentAccountsAndRetriesDelivery(t *testing.T) {
-	now := time.Now()
-	mas := &fakeMAS{users: []masadmin.User{{Username: "email-less", CreatedAt: now}, {Username: "old", CreatedAt: now.Add(-25 * time.Hour)}}}
-	mail := &fakeMailer{fail: true}
-	sweeper := NewLifecycleSweeper(mas, &fakeCashier{}, mail, Config{ServerName: "test", OperatorEmail: "operator@test"})
-	if sweeper.Sweep(context.Background()) == nil {
-		t.Fatal("delivery failure hidden")
-	}
-	mail.fail = false
-	if err := sweeper.Sweep(context.Background()); err != nil || !strings.Contains(mail.body, "@email-less:test") || strings.Contains(mail.body, "@old:test") || mail.calls != 2 {
-		t.Fatal("wrong digest", err)
-	}
-}
+	mailer := &fakeMailer{}
+	sw := NewLifecycleSweeper(mas, syn, mailer, Config{
+		ServerName:    "stage.telecrypt.io",
+		OperatorEmail: "ops@telecrypt.io",
+	})
+	sw.now = func() time.Time { return now }
 
-type missingMAS struct{ fakeMAS }
-
-func (m *missingMAS) DeactivateUser(context.Context, string) error {
-	m.calls++
-	return masadmin.ErrUserNotFound
-}
-func TestAlreadyAbsentMASAccountReportsUnresolvedSynapseState(t *testing.T) {
-	for _, listed := range []bool{false, true} {
-		mas := &missingMAS{}
-		if listed {
-			mas.users = []masadmin.User{{ID: "gone", Username: "expired"}}
-		}
-		sweeper := NewLifecycleSweeper(mas, &fakeCashier{actions: []LifecycleAction{{MXID: "@expired:test", Action: "finish_removal"}}}, &fakeMailer{}, Config{ServerName: "test"})
-		for range 2 {
-			if err := sweeper.Sweep(t.Context()); err == nil || !strings.Contains(err.Error(), "Synapse deactivation is unresolved") {
-				t.Fatal(err)
-			}
-		}
-		if !listed && mas.calls != 0 {
-			t.Fatal("attempted removal without MAS identity")
-		}
+	if err := sw.Sweep(context.Background()); err != nil {
+		t.Fatalf("Sweep: %v", err)
 	}
-}
-
-func TestForeignAndMalformedMXIDsNeverDeactivateMASUser(t *testing.T) {
-	for _, mxid := range []string{"@expired:other", "expired:test", "@@expired:test", "@expired:test:other", "@:test", "@expired:test/"} {
-		t.Run(mxid, func(t *testing.T) {
-			mas := &fakeMAS{users: []masadmin.User{{ID: "id", Username: "expired"}}}
-			sweeper := NewLifecycleSweeper(mas, &fakeCashier{}, &fakeMailer{}, Config{ServerName: "test"})
-			if err := sweeper.finishExternalRemoval(t.Context(), mxid, map[string]masadmin.User{"expired": mas.users[0]}); err == nil || mas.calls != 0 {
-				t.Fatal("invalid identity reached MAS deactivation")
-			}
-		})
+	// Only @unpaid should be billing_locked + MAS locked (owner is paid, member is mutual-consent, fresh < 48h).
+	if len(mas.locked) != 1 || mas.locked[0] != "01J00000000000000000000003" || syn.users["@unpaid:stage.telecrypt.io"].UserType != team.BillingLockedUserType {
+		t.Fatalf("unexpected locks: locked=%v unpaidType=%q", mas.locked, syn.users["@unpaid:stage.telecrypt.io"].UserType)
+	}
+	// Only @expired should be deactivated + media deleted (NOT @oplocked whose user_type != billing_locked!).
+	if len(mas.deactivated) != 1 || mas.deactivated[0] != "01J00000000000000000000005" {
+		t.Fatalf("unexpected deactivations: %v", mas.deactivated)
+	}
+	if len(syn.deleted) != 1 || syn.deleted[0] != "@expired:stage.telecrypt.io" {
+		t.Fatalf("unexpected media deletions: %v", syn.deleted)
+	}
+	// @fresh signed up 2h ago -> daily digest sent.
+	if mailer.sent != 1 {
+		t.Fatalf("expected 1 digest email, got %d", mailer.sent)
 	}
 }

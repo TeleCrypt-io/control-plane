@@ -8,6 +8,14 @@ engine="${CONTAINER_ENGINE:-docker}"
 go test -race ./...
 go vet ./...
 
+# Static Plan Web checks (TypeScript, unit tests, static build).
+(
+  cd plan-web
+  npm ci
+  npm test
+  npm run build
+)
+
 # Load the same standalone module Salt deploys, with no packaging or installation.
 if ! "$engine" image inspect "$SYNAPSE_IMAGE" >/dev/null 2>&1; then
   timeout --signal=TERM --kill-after=5s 120s "$engine" pull "$SYNAPSE_IMAGE"

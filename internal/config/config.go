@@ -1,4 +1,4 @@
-// Package config loads each public control-plane binary configuration.
+// Package config loads environment-variable configuration for Cashier and Janitor.
 package config
 
 import (
@@ -7,16 +7,54 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"unicode"
+
+	standardwebhooks "github.com/standard-webhooks/standard-webhooks/libraries/go"
 )
 
-// JanitorConfig contains only the external-service credentials Janitor uses. Cashier owns all
-// billing and lifecycle database state.
+const (
+	// DodoWebhookPath is Cashier's sole external route behind Matrix HAProxy.
+	DodoWebhookPath    = "/webhooks/dodo"
+	DefaultCashierAddr = "127.0.0.1:9011"
+)
+
+var defaultProtectedLocalparts = []string{
+	"cashier",
+	"cashier-admin",
+	"janitor",
+	"_livekit_jwt",
+	"registration",
+}
+
+// CashierConfig holds Cashier's zero-database webhook runtime configuration.
+type CashierConfig struct {
+	ListenAddr                string
+	ServerName                string
+	BillingEnvironment        string // test or live
+	DodoAPIBaseURL            string
+	SynapseAdminURL           string
+	SynapseAdminToken         string
+	MASAdminURL               string
+	MASAdminClientID          string
+	MASAdminClientSecret      string
+	DodoAPIKey                string
+	DodoWebhookSecret         string
+	DodoProductIDTeam         string
+	DodoProductIDBusiness     string
+	DodoProductIDBusinessPlus string
+	DodoProductIDMax          string
+	ProtectedMXIDs            []string
+}
+
+// JanitorConfig holds Janitor's one-shot lifecycle cleanup and digest configuration.
 type JanitorConfig struct {
+	ServerName           string
 	MASAdminURL          string
 	MASAdminClientID     string
 	MASAdminClientSecret string
-	CashierToken         string
-	ServerName           string
+	SynapseAdminURL      string
+	SynapseAdminToken    string
+	ProtectedMXIDs       []string
 	OperatorEmail        string
 	SMTPHost             string
 	SMTPUsername         string
@@ -24,12 +62,19 @@ type JanitorConfig struct {
 	SMTPFrom             string
 }
 
-func LoadJanitor() (*JanitorConfig, error) {
-	serverName, _, err := loadServerIdentity()
+func LoadCashier() (*CashierConfig, error) {
+	serverName, err := loadServerName()
 	if err != nil {
 		return nil, err
 	}
-	cashierToken, err := loadCashierServiceToken("CASHIER_JANITOR_TOKEN")
+	billingEnv := os.Getenv("BILLING_ENVIRONMENT")
+	if err := requireNonEmptyNoWhitespace("BILLING_ENVIRONMENT", billingEnv); err != nil {
+		return nil, err
+	}
+	if billingEnv != "test" && billingEnv != "live" {
+		return nil, fmt.Errorf("BILLING_ENVIRONMENT must be exactly test or live")
+	}
+	synapseAdminURL, err := loadHTTPServiceURL("SYNAPSE_ADMIN_URL")
 	if err != nil {
 		return nil, err
 	}
@@ -37,12 +82,95 @@ func LoadJanitor() (*JanitorConfig, error) {
 	if err != nil {
 		return nil, err
 	}
+	dodoBaseURL := "https://test.dodopayments.com"
+	if billingEnv == "live" {
+		dodoBaseURL = "https://live.dodopayments.com"
+	}
+	if override := os.Getenv("DODO_API_BASE_URL"); override != "" {
+		dodoBaseURL, err = validateHTTPServiceURL("DODO_API_BASE_URL", override)
+		if err != nil {
+			return nil, err
+		}
+	}
+	listenAddr := os.Getenv("LISTEN_ADDR")
+	if listenAddr == "" {
+		listenAddr = DefaultCashierAddr
+	} else if err := requireNonEmptyNoWhitespace("LISTEN_ADDR", listenAddr); err != nil {
+		return nil, err
+	}
+
+	c := &CashierConfig{
+		ListenAddr:                listenAddr,
+		ServerName:                serverName,
+		BillingEnvironment:        billingEnv,
+		DodoAPIBaseURL:            strings.TrimRight(dodoBaseURL, "/"),
+		SynapseAdminURL:           strings.TrimRight(synapseAdminURL, "/"),
+		SynapseAdminToken:         os.Getenv("SYNAPSE_ADMIN_TOKEN"),
+		MASAdminURL:               strings.TrimRight(masAdminURL, "/"),
+		MASAdminClientID:          os.Getenv("MAS_ADMIN_CLIENT_ID"),
+		MASAdminClientSecret:      os.Getenv("MAS_ADMIN_CLIENT_SECRET"),
+		DodoAPIKey:                os.Getenv("DODO_API_KEY"),
+		DodoWebhookSecret:         os.Getenv("DODO_WEBHOOK_SECRET"),
+		DodoProductIDTeam:         os.Getenv("DODO_PRODUCT_ID_TEAM"),
+		DodoProductIDBusiness:     os.Getenv("DODO_PRODUCT_ID_BUSINESS"),
+		DodoProductIDBusinessPlus: os.Getenv("DODO_PRODUCT_ID_BUSINESS_PLUS"),
+		DodoProductIDMax:          os.Getenv("DODO_PRODUCT_ID_MAX"),
+		ProtectedMXIDs:            loadProtectedMXIDs(serverName),
+	}
+
+	required := []envValue{
+		{"SYNAPSE_ADMIN_TOKEN", c.SynapseAdminToken},
+		{"MAS_ADMIN_CLIENT_ID", c.MASAdminClientID},
+		{"MAS_ADMIN_CLIENT_SECRET", c.MASAdminClientSecret},
+		{"DODO_API_KEY", c.DodoAPIKey},
+		{"DODO_WEBHOOK_SECRET", c.DodoWebhookSecret},
+		{"DODO_PRODUCT_ID_TEAM", c.DodoProductIDTeam},
+		{"DODO_PRODUCT_ID_BUSINESS", c.DodoProductIDBusiness},
+		{"DODO_PRODUCT_ID_BUSINESS_PLUS", c.DodoProductIDBusinessPlus},
+		{"DODO_PRODUCT_ID_MAX", c.DodoProductIDMax},
+	}
+	if err := requireEnvValues(required, "missing required env vars"); err != nil {
+		return nil, err
+	}
+	if !validMASClientID(c.MASAdminClientID) {
+		return nil, fmt.Errorf("MAS_ADMIN_CLIENT_ID must be a canonical 26-character MAS ULID")
+	}
+	products := map[string]struct{}{
+		c.DodoProductIDTeam:         {},
+		c.DodoProductIDBusiness:     {},
+		c.DodoProductIDBusinessPlus: {},
+		c.DodoProductIDMax:          {},
+	}
+	if len(products) != 4 {
+		return nil, fmt.Errorf("Dodo product IDs must be unique")
+	}
+	if _, err := standardwebhooks.NewWebhook(c.DodoWebhookSecret); err != nil {
+		return nil, fmt.Errorf("DODO_WEBHOOK_SECRET must be a valid webhook signing secret")
+	}
+	return c, nil
+}
+
+func LoadJanitor() (*JanitorConfig, error) {
+	serverName, err := loadServerName()
+	if err != nil {
+		return nil, err
+	}
+	masAdminURL, err := loadHTTPServiceURL("MAS_ADMIN_URL")
+	if err != nil {
+		return nil, err
+	}
+	synapseAdminURL, err := loadHTTPServiceURL("SYNAPSE_ADMIN_URL")
+	if err != nil {
+		return nil, err
+	}
 	c := &JanitorConfig{
-		MASAdminURL:          masAdminURL,
+		ServerName:           serverName,
+		MASAdminURL:          strings.TrimRight(masAdminURL, "/"),
 		MASAdminClientID:     os.Getenv("MAS_ADMIN_CLIENT_ID"),
 		MASAdminClientSecret: os.Getenv("MAS_ADMIN_CLIENT_SECRET"),
-		CashierToken:         cashierToken,
-		ServerName:           serverName,
+		SynapseAdminURL:      strings.TrimRight(synapseAdminURL, "/"),
+		SynapseAdminToken:    os.Getenv("SYNAPSE_ADMIN_TOKEN"),
+		ProtectedMXIDs:       loadProtectedMXIDs(serverName),
 		OperatorEmail:        os.Getenv("OPERATOR_EMAIL"),
 		SMTPHost:             os.Getenv("SMTP_HOST"),
 		SMTPUsername:         os.Getenv("SMTP_USERNAME"),
@@ -52,7 +180,7 @@ func LoadJanitor() (*JanitorConfig, error) {
 	required := []envValue{
 		{"MAS_ADMIN_CLIENT_ID", c.MASAdminClientID},
 		{"MAS_ADMIN_CLIENT_SECRET", c.MASAdminClientSecret},
-		{"SERVER_NAME", c.ServerName},
+		{"SYNAPSE_ADMIN_TOKEN", c.SynapseAdminToken},
 	}
 	if err := requireEnvValues(required, "missing required env vars"); err != nil {
 		return nil, err
@@ -61,26 +189,24 @@ func LoadJanitor() (*JanitorConfig, error) {
 		return nil, fmt.Errorf("MAS_ADMIN_CLIENT_ID must be a canonical 26-character MAS ULID")
 	}
 	optional := []envValue{
-		{"OPERATOR_EMAIL", c.OperatorEmail}, {"SMTP_HOST", c.SMTPHost},
-		{"SMTP_USERNAME", c.SMTPUsername}, {"SMTP_PASSWORD", c.SMTPPassword},
+		{"OPERATOR_EMAIL", c.OperatorEmail},
+		{"SMTP_HOST", c.SMTPHost},
+		{"SMTP_USERNAME", c.SMTPUsername},
+		{"SMTP_PASSWORD", c.SMTPPassword},
 		{"SMTP_FROM", c.SMTPFrom},
 	}
-	if err := rejectSurroundingWhitespace(optional); err != nil {
+	if err := rejectWhitespace(optional); err != nil {
 		return nil, err
 	}
 	mailConfigured := false
-	for _, value := range optional {
-		if value.value != "" {
+	for _, v := range optional {
+		if v.value != "" {
 			mailConfigured = true
 			break
 		}
 	}
 	if mailConfigured {
-		if err := requireEnvValues([]envValue{
-			{"OPERATOR_EMAIL", c.OperatorEmail}, {"SMTP_HOST", c.SMTPHost},
-			{"SMTP_USERNAME", c.SMTPUsername}, {"SMTP_PASSWORD", c.SMTPPassword},
-			{"SMTP_FROM", c.SMTPFrom},
-		}, "missing required Janitor mail env vars"); err != nil {
+		if err := requireEnvValues(optional, "missing required Janitor mail env vars"); err != nil {
 			return nil, err
 		}
 		if c.OperatorEmail, err = parseMailbox("OPERATOR_EMAIL", c.OperatorEmail); err != nil {
@@ -93,74 +219,32 @@ func LoadJanitor() (*JanitorConfig, error) {
 	return c, nil
 }
 
-// PlanConfig contains the browser-facing service configuration. Plan has no MAS-admin,
-// Synapse-admin, or database credentials.
-type PlanConfig struct {
-	BillingEnvironment string
-	ServerName         string
-	BackendPublicURL   string
-	PlanPublicURL      string
-	MASClientID        string
-	MASClientSecret    string
-	BillingPortalURL   string
-}
-
-func LoadPlan() (*PlanConfig, error) {
-	serverName, billingEnvironment, endpoints, err := loadBillingIdentity()
-	if err != nil {
-		return nil, err
-	}
-	c := &PlanConfig{
-		BillingEnvironment: billingEnvironment,
-		ServerName:         serverName,
-		BackendPublicURL:   endpoints.origin,
-		MASClientID:        os.Getenv("MAS_OIDC_CLIENT_ID"),
-		MASClientSecret:    os.Getenv("MAS_OIDC_CLIENT_SECRET"),
-		BillingPortalURL:   os.Getenv("PLAN_BILLING_PORTAL_URL"),
-	}
-	required := []envValue{
-		{"MAS_OIDC_CLIENT_ID", c.MASClientID}, {"MAS_OIDC_CLIENT_SECRET", c.MASClientSecret},
-	}
-	if err := requireEnvValues(required, "missing required env var"); err != nil {
-		return nil, err
-	}
-	if !validMASClientID(c.MASClientID) {
-		return nil, fmt.Errorf("MAS_OIDC_CLIENT_ID must be a canonical 26-character MAS ULID")
-	}
-	for _, link := range []envValue{
-		{"PLAN_BILLING_PORTAL_URL", c.BillingPortalURL},
-	} {
-		if err := requireEnvValues([]envValue{link}, "missing required Plan billing link env var"); err != nil {
-			return nil, err
+func loadProtectedMXIDs(serverName string) []string {
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(defaultProtectedLocalparts))
+	add := func(mxid string) {
+		mxid = strings.TrimSpace(mxid)
+		if mxid == "" {
+			return
 		}
-		if err := validatePublicHTTPSLink(link.value, link.name); err != nil {
-			return nil, err
+		if !strings.HasPrefix(mxid, "@") {
+			mxid = "@" + mxid + ":" + serverName
+		}
+		if _, ok := seen[mxid]; ok {
+			return
+		}
+		seen[mxid] = struct{}{}
+		out = append(out, mxid)
+	}
+	for _, localpart := range defaultProtectedLocalparts {
+		add(localpart)
+	}
+	for _, envName := range []string{"PROTECTED_LOCALPARTS", "CASHIER_PROTECTED_MXIDS"} {
+		for _, item := range strings.Split(os.Getenv(envName), ",") {
+			add(item)
 		}
 	}
-	c.PlanPublicURL = endpoints.plan
-	if err := validatePublicHTTPSURL(c.BackendPublicURL, "derived backend URL"); err != nil {
-		return nil, err
-	}
-	return c, nil
-}
-
-func loadCashierServiceToken(name string) (string, error) {
-	value := os.Getenv(name)
-	if len(value) != 64 {
-		return "", fmt.Errorf("%s must be 64 lowercase hexadecimal characters", name)
-	}
-	for _, char := range value {
-		if !((char >= '0' && char <= '9') || (char >= 'a' && char <= 'f')) {
-			return "", fmt.Errorf("%s must be 64 lowercase hexadecimal characters", name)
-		}
-	}
-	return value, nil
-}
-
-type backendEndpoints struct {
-	origin string
-	mas    string
-	plan   string
+	return out
 }
 
 type envValue struct {
@@ -183,21 +267,21 @@ func validMASClientID(value string) bool {
 
 func requireEnvValues(values []envValue, missingPrefix string) error {
 	var missing []string
-	for _, value := range values {
-		if value.value == "" {
-			missing = append(missing, value.name)
+	for _, v := range values {
+		if v.value == "" {
+			missing = append(missing, v.name)
 		}
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("%s: %s", missingPrefix, strings.Join(missing, ", "))
 	}
-	return rejectSurroundingWhitespace(values)
+	return rejectWhitespace(values)
 }
 
-func rejectSurroundingWhitespace(values []envValue) error {
-	for _, value := range values {
-		if value.value != "" {
-			if err := requireNonEmptyNoSurroundingWhitespace(value.name, value.value); err != nil {
+func rejectWhitespace(values []envValue) error {
+	for _, v := range values {
+		if v.value != "" {
+			if err := requireNonEmptyNoWhitespace(v.name, v.value); err != nil {
 				return err
 			}
 		}
@@ -210,54 +294,10 @@ func loadServerName() (string, error) {
 	if serverName == "" {
 		return "", fmt.Errorf("missing required env var: SERVER_NAME")
 	}
-	if err := requireNonEmptyNoSurroundingWhitespace("SERVER_NAME", serverName); err != nil {
+	if err := validateServerName(serverName); err != nil {
 		return "", err
 	}
 	return serverName, nil
-}
-
-func loadServerIdentity() (string, backendEndpoints, error) {
-	serverName, err := loadServerName()
-	if err != nil {
-		return "", backendEndpoints{}, err
-	}
-	endpoints, err := deriveBackendEndpoints(serverName)
-	if err != nil {
-		return "", backendEndpoints{}, err
-	}
-	return serverName, endpoints, nil
-}
-
-// loadBillingIdentity requires an explicit server name and billing mode for Plan.
-func loadBillingIdentity() (string, string, backendEndpoints, error) {
-	serverName, endpoints, err := loadServerIdentity()
-	if err != nil {
-		return "", "", backendEndpoints{}, err
-	}
-	billingEnvironment, present := os.LookupEnv("BILLING_ENVIRONMENT")
-	if !present || billingEnvironment == "" {
-		return "", "", backendEndpoints{}, fmt.Errorf("missing required env var: BILLING_ENVIRONMENT")
-	}
-	if err := requireNonEmptyNoSurroundingWhitespace("BILLING_ENVIRONMENT", billingEnvironment); err != nil {
-		return "", "", backendEndpoints{}, err
-	}
-	if billingEnvironment != "test" && billingEnvironment != "live" {
-		return "", "", backendEndpoints{}, fmt.Errorf("invalid SERVER_NAME/BILLING_ENVIRONMENT profile")
-	}
-	return serverName, billingEnvironment, endpoints, nil
-}
-
-func deriveBackendEndpoints(serverName string) (backendEndpoints, error) {
-	if err := validateServerName(serverName); err != nil {
-		return backendEndpoints{}, err
-	}
-	backendHost := "backend." + serverName
-	origin := "https://" + backendHost
-	return backendEndpoints{
-		origin: origin,
-		mas:    origin,
-		plan:   origin + "/plan/overview",
-	}, nil
 }
 
 func validateServerName(serverName string) error {
@@ -268,7 +308,7 @@ func validateServerName(serverName string) error {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return fmt.Errorf("SERVER_NAME must be a valid hostname")
 		}
-		for i := 0; i < len(label); i++ {
+		for i := range label {
 			c := label[i]
 			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' {
 				return fmt.Errorf("SERVER_NAME must be a valid hostname")
@@ -278,9 +318,14 @@ func validateServerName(serverName string) error {
 	return nil
 }
 
-func requireNonEmptyNoSurroundingWhitespace(name, value string) error {
-	if value == "" || strings.TrimSpace(value) != value {
-		return fmt.Errorf("%s must be non-empty and must not have surrounding whitespace", name)
+func requireNonEmptyNoWhitespace(name, value string) error {
+	if value == "" {
+		return fmt.Errorf("%s must be non-empty", name)
+	}
+	for _, r := range value {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("%s must not contain whitespace or control characters", name)
+		}
 	}
 	return nil
 }
@@ -293,30 +338,21 @@ func parseMailbox(name, value string) (string, error) {
 	return address.Address, nil
 }
 
-func validatePublicHTTPSURL(raw, name string) error {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("%s must be a public HTTPS URL", name)
-	}
-	return nil
-}
-
 func loadHTTPServiceURL(name string) (string, error) {
 	raw := os.Getenv(name)
 	if raw == "" {
 		return "", fmt.Errorf("missing required env var: %s", name)
+	}
+	return validateHTTPServiceURL(name, raw)
+}
+
+func validateHTTPServiceURL(name, raw string) (string, error) {
+	if err := requireNonEmptyNoWhitespace(name, raw); err != nil {
+		return "", err
 	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return "", fmt.Errorf("%s must be an absolute HTTP or HTTPS URL", name)
 	}
 	return raw, nil
-}
-
-func validatePublicHTTPSLink(raw, name string) error {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" {
-		return fmt.Errorf("%s must be a public HTTPS link", name)
-	}
-	return nil
 }
