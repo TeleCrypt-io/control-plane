@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -13,18 +14,14 @@ import (
 
 	"github.com/TeleCrypt-io/controlplane/internal/cashier"
 	"github.com/TeleCrypt-io/controlplane/internal/config"
-	"github.com/TeleCrypt-io/controlplane/internal/healthcheck"
+	"github.com/TeleCrypt-io/controlplane/internal/httpx"
 	"github.com/TeleCrypt-io/controlplane/internal/masadmin"
 	"github.com/TeleCrypt-io/controlplane/internal/synapseadmin"
 )
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
-		addr := os.Getenv("LISTEN_ADDR")
-		if addr == "" {
-			addr = config.DefaultCashierAddr
-		}
-		if err := healthcheck.Check("http://"+addr+"/health", nil); err != nil {
+		if err := runHealthcheck(); err != nil {
 			os.Exit(1)
 		}
 		return
@@ -32,6 +29,32 @@ func main() {
 	if err := run(); err != nil {
 		os.Exit(1)
 	}
+}
+
+func runHealthcheck() error {
+	addr := os.Getenv("LISTEN_ADDR")
+	if addr == "" {
+		addr = config.DefaultCashierAddr
+	}
+	if host, port, err := net.SplitHostPort(addr); err == nil && (host == "" || host == "0.0.0.0" || host == "::") {
+		addr = net.JoinHostPort("127.0.0.1", port)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/health", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := httpx.NewClient(2*time.Second, "healthcheck").Do(req)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, readErr, closeErr := httpx.ReadAndClose(resp.Body)
+		return httpx.NewResponseError("healthcheck", resp.StatusCode, body, readErr, closeErr)
+	}
+	readErr, closeErr := httpx.DrainAndClose(resp.Body)
+	return errors.Join(readErr, closeErr)
 }
 
 func run() error {

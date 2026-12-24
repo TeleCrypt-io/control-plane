@@ -36,6 +36,17 @@ class PlanTier:
     storage_bytes: int
 
 
+@dataclass(frozen=True)
+class _UserState:
+    exists: bool
+    active: bool
+    user_type: str | None
+
+
+class _LookupError(Exception):
+    """Raised when Synapse user_state or account_data lookup fails; callers fail closed."""
+
+
 PAID_TIERS: Mapping[str, PlanTier] = {
     "team": PlanTier("team", 3, 5 * GB),
     "business": PlanTier("business", 10, 25 * GB),
@@ -129,24 +140,27 @@ class TcController:
             return False
         return bool(self._hs.is_mine(uid))
 
-    async def _get_user_state(self, user_id: str) -> tuple[bool, str | None]:
+    async def _get_user_state(self, user_id: str) -> _UserState:
         try:
             info = await self._api.get_userinfo_by_id(user_id)
-        except Exception:
+        except Exception as err:
             logger.error("tc_controller: native user_type lookup failed")
-            return False, None
+            raise _LookupError("native user_type lookup failed") from err
         if info is None:
-            return False, None
-        if getattr(info, "is_deactivated", False) or getattr(info, "locked", False) or getattr(info, "suspended", False):
-            return False, None
-        return True, getattr(info, "user_type", None)
+            return _UserState(exists=False, active=False, user_type=None)
+        inactive = bool(
+            getattr(info, "is_deactivated", False)
+            or getattr(info, "locked", False)
+            or getattr(info, "suspended", False)
+        )
+        return _UserState(exists=True, active=not inactive, user_type=getattr(info, "user_type", None))
 
     async def _get_team_data(self, user_id: str) -> Mapping[str, Any] | None:
         try:
             data = await self._api.account_data_manager.get_global(user_id, TEAM_ACCOUNT_DATA_TYPE)
-        except Exception:
+        except Exception as err:
             logger.error("tc_controller: global account_data lookup failed")
-            return None
+            raise _LookupError("global account_data lookup failed") from err
         return data if isinstance(data, Mapping) else None
 
     def _honored_owner_slots(self, owner_data: Mapping[str, Any] | None, owner_id: str, tier: PlanTier) -> list[str]:
@@ -168,47 +182,51 @@ class TcController:
         return slots
 
     async def _resolve_team(self, user_id: str) -> tuple[str, PlanTier, list[str]] | None:
-        """Resolve (owner_id, tier, mutual_team_members) for user_id, or None if unpaid."""
+        """Resolve (owner_id, tier, mutual_team_members) for user_id, or None if unpaid/on error."""
         if not self._is_local_mxid(user_id):
             return None
-        active, user_type = await self._get_user_state(user_id)
-        if not active or user_type == "billing_locked":
-            return None
-        owner_id: str
-        tier: PlanTier | None = PAID_TIERS.get(user_type or "")
-        if tier is not None:
-            owner_id = user_id
-        else:
-            member_data = await self._get_team_data(user_id)
-            claimed_owner = member_data.get("owner") if member_data else None
-            if not self._is_local_mxid(claimed_owner) or claimed_owner == user_id:
+        try:
+            state = await self._get_user_state(user_id)
+            if not state.active or state.user_type == "billing_locked":
                 return None
-            owner_active, owner_type = await self._get_user_state(claimed_owner)
-            if not owner_active:
-                return None
-            tier = PAID_TIERS.get(owner_type or "")
-            if tier is None:
-                return None
-            owner_id = claimed_owner
+            owner_id: str
+            tier: PlanTier | None = PAID_TIERS.get(state.user_type or "")
+            if tier is not None:
+                owner_id = user_id
+            else:
+                member_data = await self._get_team_data(user_id)
+                claimed_owner = member_data.get("owner") if member_data else None
+                if not self._is_local_mxid(claimed_owner) or claimed_owner == user_id:
+                    return None
+                owner_state = await self._get_user_state(claimed_owner)
+                if not owner_state.active:
+                    return None
+                tier = PAID_TIERS.get(owner_state.user_type or "")
+                if tier is None:
+                    return None
+                owner_id = claimed_owner
 
-        owner_data = await self._get_team_data(owner_id)
-        slots = self._honored_owner_slots(owner_data, owner_id, tier)
-        if user_id != owner_id and user_id not in slots:
-            return None
+            owner_data = await self._get_team_data(owner_id)
+            slots = self._honored_owner_slots(owner_data, owner_id, tier)
+            if user_id != owner_id and user_id not in slots:
+                return None
 
-        # Only active non-owner members who mutually name owner_id share this team's quota.
-        members = [owner_id]
-        for candidate in slots:
-            if candidate == user_id:
-                members.append(candidate)
-                continue
-            candidate_active, candidate_type = await self._get_user_state(candidate)
-            if not candidate_active or candidate_type == "billing_locked" or candidate_type in PAID_TIERS:
-                continue
-            candidate_data = await self._get_team_data(candidate)
-            if candidate_data and candidate_data.get("owner") == owner_id:
-                members.append(candidate)
-        return owner_id, tier, members
+            # Include every non-paid-owner mutual teammate (even if deactivated or locked) so
+            # leftover local_media_repository bytes stay counted until Janitor purges them.
+            members = [owner_id]
+            for candidate in slots:
+                if candidate == user_id:
+                    members.append(candidate)
+                    continue
+                candidate_state = await self._get_user_state(candidate)
+                if not candidate_state.exists or candidate_state.user_type in PAID_TIERS:
+                    continue
+                candidate_data = await self._get_team_data(candidate)
+                if candidate_data and candidate_data.get("owner") == owner_id:
+                    members.append(candidate)
+            return owner_id, tier, members
+        except _LookupError:
+            return None
 
     async def _team_storage_bytes(self, member_ids: list[str]) -> int | None:
         if not member_ids:

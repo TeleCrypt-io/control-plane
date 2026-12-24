@@ -136,3 +136,42 @@ func TestReadGlobalAccountDataAcceptsOverOneMiBResponse(t *testing.T) {
 		t.Fatalf("unexpected account data: %+v", data)
 	}
 }
+
+func TestListUsersWithMediaPagination(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_synapse/admin/v1/statistics/users/media" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		switch r.URL.Query().Get("from") {
+		case "":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"users": []map[string]any{
+					{"user_id": "@alice:stage.telecrypt.io", "media_count": 3},
+					{"user_id": "@empty:stage.telecrypt.io", "media_count": 0},
+				},
+				"next_token": 2,
+				"total":      3,
+			})
+		case "2":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"users": []map[string]any{
+					{"user_id": "@bob:stage.telecrypt.io", "media_count": 1},
+				},
+				"total": 3,
+			})
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "tok")
+	got, err := client.ListUsersWithMedia(context.Background())
+	if err != nil {
+		t.Fatalf("ListUsersWithMedia: %v", err)
+	}
+	if len(got) != 2 || got["@alice:stage.telecrypt.io"] != 3 || got["@bob:stage.telecrypt.io"] != 1 {
+		t.Fatalf("ListUsersWithMedia = %v", got)
+	}
+}

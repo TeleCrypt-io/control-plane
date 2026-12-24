@@ -8,6 +8,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -21,8 +23,9 @@ import (
 )
 
 type fakeDodo struct {
-	subs     map[string]DodoSubscription
-	payments map[string]DodoPayment
+	subs        map[string]DodoSubscription
+	payments    map[string]DodoPayment
+	subPayments map[string][]DodoPayment
 }
 
 func (f *fakeDodo) GetSubscription(_ context.Context, id string) (DodoSubscription, error) {
@@ -39,6 +42,31 @@ func (f *fakeDodo) GetPayment(_ context.Context, id string) (DodoPayment, error)
 		return DodoPayment{}, ErrDodoNotFound
 	}
 	return p, nil
+}
+
+func (f *fakeDodo) ListSubscriptionPayments(_ context.Context, subID string) ([]DodoPayment, error) {
+	if f.subPayments != nil {
+		if list, ok := f.subPayments[subID]; ok {
+			return list, nil
+		}
+	}
+	var out []DodoPayment
+	for _, p := range f.payments {
+		if p.SubscriptionID == subID && p.Status == "succeeded" {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func paidPayment(paymentID, subID string, at time.Time) DodoPayment {
+	return DodoPayment{
+		PaymentID:      paymentID,
+		SubscriptionID: subID,
+		Status:         "succeeded",
+		TotalAmount:    2500,
+		CreatedAt:      at,
+	}
 }
 
 type fakeSynapse struct {
@@ -215,7 +243,8 @@ func TestCheckoutReferenceBindingSpoofRejectionAndLifecycle(t *testing.T) {
 			},
 		},
 		payments: map[string]DodoPayment{
-			"pay_1": {PaymentID: "pay_1", SubscriptionID: "sub_real", Status: "succeeded"},
+			"pay_spoof": paidPayment("pay_spoof", "sub_spoof", now),
+			"pay_1":     paidPayment("pay_1", "sub_real", now),
 		},
 	}
 	mas := &fakeMAS{users: map[string]masadmin.User{}}
@@ -243,7 +272,24 @@ func TestCheckoutReferenceBindingSpoofRejectionAndLifecycle(t *testing.T) {
 		t.Fatalf("bind failed: code=%d user=%+v", rec.Code, syn.users[alice])
 	}
 
-	// 3. Plan upgrade works through permanent binding even after checkout reference is wiped.
+	// 3. Reusing the same checkout_ref for a second subscription is rejected even before expiry.
+	dodo.subs["sub_reuse"] = DodoSubscription{
+		SubscriptionID: "sub_reuse",
+		ProductID:      "pdt_team",
+		Status:         "active",
+		Metadata:       map[string]any{"user": alice, "checkout_ref": "valid-secret-ref-0123456789abcdef"},
+	}
+	dodo.payments["pay_reuse"] = paidPayment("pay_reuse", "sub_reuse", now.Add(time.Minute))
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_reuse", map[string]any{
+		"type": "subscription.active",
+		"data": map[string]any{"subscription_id": "sub_reuse"},
+	}))
+	if rec.Code != http.StatusOK || len(syn.users[alice].ExternalIDs) != 1 {
+		t.Fatalf("reused checkout_ref was bound: code=%d user=%+v", rec.Code, syn.users[alice])
+	}
+
+	// 4. Plan upgrade works through permanent binding even after checkout reference is wiped.
 	delete(syn.accountData[alice], team.CheckoutAccountDataType)
 	dodo.subs["sub_real"] = DodoSubscription{SubscriptionID: "sub_real", ProductID: "pdt_business", Status: "active"}
 	rec = httptest.NewRecorder()
@@ -255,7 +301,10 @@ func TestCheckoutReferenceBindingSpoofRejectionAndLifecycle(t *testing.T) {
 		t.Fatalf("upgrade failed: code=%d user=%+v", rec.Code, syn.users[alice])
 	}
 
-	// 4. Refund resolves subscription via Dodo payment lookup and resets Alice straight to free.
+	// 5. Refund resolves subscription via Dodo payment lookup and resets Alice to free durably.
+	p1 := dodo.payments["pay_1"]
+	p1.RefundStatus = "full"
+	dodo.payments["pay_1"] = p1
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_refund", map[string]any{
 		"type": "refund.succeeded",
@@ -263,6 +312,83 @@ func TestCheckoutReferenceBindingSpoofRejectionAndLifecycle(t *testing.T) {
 	}))
 	if rec.Code != http.StatusOK || syn.users[alice].UserType != team.UserTypeFree {
 		t.Fatalf("refund failed: code=%d user=%+v", rec.Code, syn.users[alice])
+	}
+
+	// 6. A subsequent subscription.active webhook for the refunded subscription MUST NOT re-grant.
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_after_refund", map[string]any{
+		"type": "subscription.active",
+		"data": map[string]any{"subscription_id": "sub_real"},
+	}))
+	if rec.Code != http.StatusOK || syn.users[alice].UserType != team.UserTypeFree {
+		t.Fatalf("refunded subscription re-granted on follow-up webhook: code=%d user=%+v", rec.Code, syn.users[alice])
+	}
+
+	// 7. A newer unrefunded positive payment on the subscription restores entitlement via payment.succeeded.
+	dodo.payments["pay_2"] = paidPayment("pay_2", "sub_real", now.Add(time.Hour))
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_pay2", map[string]any{
+		"type": "payment.succeeded",
+		"data": map[string]any{"payment_id": "pay_2"},
+	}))
+	if rec.Code != http.StatusOK || syn.users[alice].UserType != team.UserTypeBusiness {
+		t.Fatalf("newer positive payment did not restore tier: code=%d user=%+v", rec.Code, syn.users[alice])
+	}
+}
+
+func TestPositivePaymentRequiredAndPaymentSucceededActivates(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	alice := "@alice:stage.telecrypt.io"
+	syn := &fakeSynapse{
+		users: map[string]synapseadmin.User{
+			alice: {MXID: alice, UserType: team.UserTypeFree},
+		},
+		accountData: map[string]map[string]map[string]any{
+			alice: {
+				team.CheckoutAccountDataType: {
+					"ref":        "valid-secret-ref-0123456789abcdef",
+					"product_id": "pdt_team",
+					"created_at": now.Add(-5 * time.Minute).Format(time.RFC3339),
+				},
+			},
+		},
+	}
+	dodo := &fakeDodo{
+		subs: map[string]DodoSubscription{
+			"sub_zero": {
+				SubscriptionID: "sub_zero",
+				ProductID:      "pdt_team",
+				Status:         "active",
+				Metadata:       map[string]any{"user": alice, "checkout_ref": "valid-secret-ref-0123456789abcdef"},
+			},
+		},
+		payments: map[string]DodoPayment{
+			"pay_zero": {PaymentID: "pay_zero", SubscriptionID: "sub_zero", Status: "succeeded", TotalAmount: 0, CreatedAt: now},
+		},
+	}
+	cfg := testConfig()
+	srv, _ := NewServer(cfg, dodo, syn, &fakeMAS{users: map[string]masadmin.User{}})
+	srv.now = func() time.Time { return now }
+
+	// Zero-amount payment must not bind or upgrade.
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_zero", map[string]any{
+		"type": "subscription.active",
+		"data": map[string]any{"subscription_id": "sub_zero"},
+	}))
+	if rec.Code != http.StatusOK || syn.users[alice].UserType != team.UserTypeFree || len(syn.users[alice].ExternalIDs) != 0 {
+		t.Fatalf("zero-amount subscription wrongly activated: code=%d user=%+v", rec.Code, syn.users[alice])
+	}
+
+	// Once positive payment settles, payment.succeeded binds and activates.
+	dodo.payments["pay_pos"] = paidPayment("pay_pos", "sub_zero", now.Add(time.Minute))
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_pos", map[string]any{
+		"type": "payment.succeeded",
+		"data": map[string]any{"subscription_id": "sub_zero", "payment_id": "pay_pos"},
+	}))
+	if rec.Code != http.StatusOK || syn.users[alice].UserType != team.UserTypeTeam || len(syn.users[alice].ExternalIDs) != 1 {
+		t.Fatalf("payment.succeeded failed to activate: code=%d user=%+v", rec.Code, syn.users[alice])
 	}
 }
 
@@ -290,6 +416,10 @@ func TestInstantMASUnlockOnlyForBillingLockedAndDelayedCancelSafety(t *testing.T
 			"sub_alice_new": {SubscriptionID: "sub_alice_new", ProductID: "pdt_max", Status: "active"},
 			"sub_bob":       {SubscriptionID: "sub_bob", ProductID: "pdt_team", Status: "active"},
 		},
+		payments: map[string]DodoPayment{
+			"pay_a": paidPayment("pay_a", "sub_alice_new", lockedAt),
+			"pay_b": paidPayment("pay_b", "sub_bob", lockedAt),
+		},
 	}
 	mas := &fakeMAS{
 		users: map[string]masadmin.User{
@@ -298,6 +428,11 @@ func TestInstantMASUnlockOnlyForBillingLockedAndDelayedCancelSafety(t *testing.T
 		},
 	}
 	cfg := testConfig()
+	lockPath := filepath.Join(t.TempDir(), "controlplane.lock")
+	if err := os.WriteFile(lockPath, nil, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	cfg.LifecycleLockFile = lockPath
 	srv, _ := NewServer(cfg, dodo, syn, mas)
 
 	// Billing-locked Alice recovers -> upgrades to max AND unlocks MAS immediately.
@@ -353,6 +488,9 @@ func TestPaymentRecoveryUnlocksBillingLockedMutualTeamMembersOnly(t *testing.T) 
 	dodo := &fakeDodo{
 		subs: map[string]DodoSubscription{
 			"sub_team": {SubscriptionID: "sub_team", ProductID: "pdt_business", Status: "active"},
+		},
+		payments: map[string]DodoPayment{
+			"pay_team": paidPayment("pay_team", "sub_team", lockedAt),
 		},
 	}
 	mas := &fakeMAS{
@@ -414,6 +552,10 @@ func TestTransientMASUnlockFailurePreservesBillingLockedAndLowerTierRenewalDoesN
 			"sub_low":  {SubscriptionID: "sub_low", ProductID: "pdt_team", Status: "active"},
 			"sub_high": {SubscriptionID: "sub_high", ProductID: "pdt_max", Status: "active"},
 		},
+		payments: map[string]DodoPayment{
+			"pay_low":  paidPayment("pay_low", "sub_low", lockedAt),
+			"pay_high": paidPayment("pay_high", "sub_high", lockedAt),
+		},
 	}
 	mas := &fakeMAS{
 		users: map[string]masadmin.User{
@@ -473,5 +615,25 @@ func TestTransientMASUnlockFailurePreservesBillingLockedAndLowerTierRenewalDoesN
 	}
 	if len(mas.unlocked) != 2 {
 		t.Fatalf("expected owner and member unlocked, got %v", mas.unlocked)
+	}
+}
+
+func TestDodoClientListSubscriptionPaymentsHandlesNullRefundStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/payments" || r.URL.Query().Get("subscription_id") != "sub_1" || r.URL.Query().Get("status") != "succeeded" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{"items":[{"payment_id":"pay_1","subscription_id":"sub_1","status":"succeeded","total_amount":2500,"refund_status":null,"created_at":"2026-12-24T12:00:00Z"}]}`))
+	}))
+	defer srv.Close()
+
+	client := NewDodoClient(srv.URL, "api-key")
+	items, err := client.ListSubscriptionPayments(context.Background(), "sub_1")
+	if err != nil {
+		t.Fatalf("ListSubscriptionPayments: %v", err)
+	}
+	if len(items) != 1 || items[0].TotalAmount != 2500 || items[0].RefundStatus != "" {
+		t.Fatalf("unexpected payments: %+v", items)
 	}
 }

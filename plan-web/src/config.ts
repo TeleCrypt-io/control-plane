@@ -36,6 +36,17 @@ export function loadConfig(env: Record<string, string | undefined> = import.meta
       ? "https://checkout.dodopayments.com/buy/"
       : "https://test.checkout.dodopayments.com/buy/";
   const dodoPortalUrl = (env.VITE_DODO_PORTAL_URL ?? "").trim();
+  if (dodoPortalUrl) {
+    let parsed: URL;
+    try {
+      parsed = new URL(dodoPortalUrl);
+    } catch {
+      throw new Error("VITE_DODO_PORTAL_URL must be a valid HTTPS URL");
+    }
+    if (parsed.protocol !== "https:") {
+      throw new Error("VITE_DODO_PORTAL_URL must use https:");
+    }
+  }
 
   return {
     serverName,

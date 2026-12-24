@@ -269,19 +269,32 @@ export function loadSession(): Session | null {
 }
 
 export async function logout(session: Session): Promise<void> {
-  clearSession();
-  if (!session.revocationEndpoint) return;
+  if (!session.revocationEndpoint) {
+    throw new Error("Server sign-out could not be confirmed: revocation endpoint is unavailable.");
+  }
   const tokens = [session.refreshToken, session.accessToken].filter((t): t is string => Boolean(t));
+  const failures: string[] = [];
   await Promise.all(
-    tokens.map((token) =>
-      fetch(session.revocationEndpoint!, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          token,
-          client_id: session.clientId,
-        }),
-      }).catch(() => undefined),
-    ),
+    tokens.map(async (token) => {
+      try {
+        const res = await fetch(session.revocationEndpoint!, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            token,
+            client_id: session.clientId,
+          }),
+        });
+        if (!res.ok) {
+          failures.push(`HTTP ${res.status}`);
+        }
+      } catch (err) {
+        failures.push(err instanceof Error ? err.message : "network error");
+      }
+    }),
   );
+  if (failures.length > 0) {
+    throw new Error(`Server sign-out failed (${failures.join(", ")}). Retry or clear this browser session locally.`);
+  }
+  clearSession();
 }

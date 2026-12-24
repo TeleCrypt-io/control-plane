@@ -1,4 +1,4 @@
-// Package team defines TeleCrypt plan tiers, limits, and mutual-consent team rules.
+// Package team defines TeleCrypt plan tiers, seat limits, and mutual-consent team rules.
 package team
 
 import (
@@ -30,24 +30,17 @@ const (
 	UserTypeMax          = "max"
 )
 
-const (
-	bytesPerGB = int64(1_000_000_000)
-	bytesPerTB = 1_000 * bytesPerGB
-)
-
-// Tier describes one fixed plan's allowance and seat limit.
+// Tier describes one fixed plan's seat limit.
 type Tier struct {
-	UserType     string
-	DisplayName  string
-	StorageBytes int64
-	SeatLimit    int
+	UserType  string
+	SeatLimit int
 }
 
 var paidTiers = map[string]Tier{
-	UserTypeTeam:         {UserType: UserTypeTeam, DisplayName: "Team", StorageBytes: 5 * bytesPerGB, SeatLimit: 3},
-	UserTypeBusiness:     {UserType: UserTypeBusiness, DisplayName: "Business", StorageBytes: 25 * bytesPerGB, SeatLimit: 10},
-	UserTypeBusinessPlus: {UserType: UserTypeBusinessPlus, DisplayName: "Business+", StorageBytes: 100 * bytesPerGB, SeatLimit: 25},
-	UserTypeMax:          {UserType: UserTypeMax, DisplayName: "Max", StorageBytes: bytesPerTB, SeatLimit: 100},
+	UserTypeTeam:         {UserType: UserTypeTeam, SeatLimit: 3},
+	UserTypeBusiness:     {UserType: UserTypeBusiness, SeatLimit: 10},
+	UserTypeBusinessPlus: {UserType: UserTypeBusinessPlus, SeatLimit: 25},
+	UserTypeMax:          {UserType: UserTypeMax, SeatLimit: 100},
 }
 
 // PaidTier returns the tier definition when userType is an active paid tier.

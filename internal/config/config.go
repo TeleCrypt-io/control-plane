@@ -20,14 +20,6 @@ const (
 	DefaultCashierAddr = "127.0.0.1:9011"
 )
 
-var defaultProtectedLocalparts = []string{
-	"cashier",
-	"cashier-admin",
-	"janitor",
-	"_livekit_jwt",
-	"registration",
-}
-
 // CashierConfig holds Cashier's zero-database webhook runtime configuration.
 type CashierConfig struct {
 	ListenAddr                string
@@ -46,6 +38,7 @@ type CashierConfig struct {
 	DodoProductIDBusinessPlus string
 	DodoProductIDMax          string
 	ProtectedMXIDs            []string
+	LifecycleLockFile         string
 }
 
 // JanitorConfig holds Janitor's one-shot lifecycle cleanup and digest configuration.
@@ -57,6 +50,7 @@ type JanitorConfig struct {
 	SynapseAdminURL      string
 	SynapseAdminToken    string
 	ProtectedMXIDs       []string
+	LifecycleLockFile    string
 	OperatorEmail        string
 	SMTPHost             string
 	SMTPUsername         string
@@ -91,24 +85,24 @@ func LoadCashier() (*CashierConfig, error) {
 	if billingEnv == "live" {
 		dodoBaseURL = "https://live.dodopayments.com"
 	}
-	if override := os.Getenv("DODO_API_BASE_URL"); override != "" {
-		dodoBaseURL, err = validateHTTPServiceURL("DODO_API_BASE_URL", override)
-		if err != nil {
-			return nil, err
-		}
-	}
 	listenAddr := os.Getenv("LISTEN_ADDR")
 	if listenAddr == "" {
 		listenAddr = DefaultCashierAddr
 	} else if err := requireNonEmptyNoWhitespace("LISTEN_ADDR", listenAddr); err != nil {
 		return nil, err
 	}
+	lockFile := os.Getenv("LIFECYCLE_LOCK_FILE")
+	if lockFile != "" {
+		if err := requireNonEmptyNoWhitespace("LIFECYCLE_LOCK_FILE", lockFile); err != nil {
+			return nil, err
+		}
+	}
 
 	c := &CashierConfig{
 		ListenAddr:                listenAddr,
 		ServerName:                serverName,
 		BillingEnvironment:        billingEnv,
-		DodoAPIBaseURL:            strings.TrimRight(dodoBaseURL, "/"),
+		DodoAPIBaseURL:            dodoBaseURL,
 		SynapseAdminURL:           strings.TrimRight(synapseAdminURL, "/"),
 		SynapseAdminToken:         os.Getenv("SYNAPSE_ADMIN_TOKEN"),
 		MASAdminURL:               strings.TrimRight(masAdminURL, "/"),
@@ -121,6 +115,7 @@ func LoadCashier() (*CashierConfig, error) {
 		DodoProductIDBusinessPlus: os.Getenv("DODO_PRODUCT_ID_BUSINESS_PLUS"),
 		DodoProductIDMax:          os.Getenv("DODO_PRODUCT_ID_MAX"),
 		ProtectedMXIDs:            loadProtectedMXIDs(serverName),
+		LifecycleLockFile:         lockFile,
 	}
 
 	required := []envValue{
@@ -168,6 +163,12 @@ func LoadJanitor() (*JanitorConfig, error) {
 	if err != nil {
 		return nil, err
 	}
+	lockFile := os.Getenv("LIFECYCLE_LOCK_FILE")
+	if lockFile != "" {
+		if err := requireNonEmptyNoWhitespace("LIFECYCLE_LOCK_FILE", lockFile); err != nil {
+			return nil, err
+		}
+	}
 	c := &JanitorConfig{
 		ServerName:           serverName,
 		MASAdminURL:          strings.TrimRight(masAdminURL, "/"),
@@ -176,6 +177,7 @@ func LoadJanitor() (*JanitorConfig, error) {
 		SynapseAdminURL:      strings.TrimRight(synapseAdminURL, "/"),
 		SynapseAdminToken:    os.Getenv("SYNAPSE_ADMIN_TOKEN"),
 		ProtectedMXIDs:       loadProtectedMXIDs(serverName),
+		LifecycleLockFile:    lockFile,
 		OperatorEmail:        os.Getenv("OPERATOR_EMAIL"),
 		SMTPHost:             os.Getenv("SMTP_HOST"),
 		SMTPUsername:         os.Getenv("SMTP_USERNAME"),
@@ -224,28 +226,23 @@ func LoadJanitor() (*JanitorConfig, error) {
 	return c, nil
 }
 
+// loadProtectedMXIDs parses PROTECTED_LOCALPARTS (the single authoritative list owned by Salt Pillar).
 func loadProtectedMXIDs(serverName string) []string {
 	seen := map[string]struct{}{}
-	out := make([]string, 0, len(defaultProtectedLocalparts))
-	add := func(mxid string) {
-		mxid = strings.TrimSpace(mxid)
+	var out []string
+	for _, item := range strings.Split(os.Getenv("PROTECTED_LOCALPARTS"), ",") {
+		mxid := strings.TrimSpace(item)
 		if mxid == "" {
-			return
+			continue
 		}
 		if !strings.HasPrefix(mxid, "@") {
 			mxid = "@" + mxid + ":" + serverName
 		}
 		if _, ok := seen[mxid]; ok {
-			return
+			continue
 		}
 		seen[mxid] = struct{}{}
 		out = append(out, mxid)
-	}
-	for _, localpart := range defaultProtectedLocalparts {
-		add(localpart)
-	}
-	for _, item := range strings.Split(os.Getenv("PROTECTED_LOCALPARTS"), ",") {
-		add(item)
 	}
 	return out
 }

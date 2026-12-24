@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/base64"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -26,8 +27,8 @@ func setCashierEnv(t *testing.T) {
 	t.Setenv("DODO_PRODUCT_ID_BUSINESS_PLUS", "pdt_business_plus")
 	t.Setenv("DODO_PRODUCT_ID_MAX", "pdt_max")
 	t.Setenv("LISTEN_ADDR", "")
-	t.Setenv("DODO_API_BASE_URL", "")
-	t.Setenv("PROTECTED_LOCALPARTS", "")
+	t.Setenv("PROTECTED_LOCALPARTS", "cashier,janitor")
+	t.Setenv("LIFECYCLE_LOCK_FILE", "/run/controlplane.lock")
 }
 
 func TestLoadCashierValidAndProfileDefaults(t *testing.T) {
@@ -42,6 +43,14 @@ func TestLoadCashierValidAndProfileDefaults(t *testing.T) {
 	if cfg.DodoAPIBaseURL != "https://test.dodopayments.com" {
 		t.Fatalf("DodoAPIBaseURL = %q", cfg.DodoAPIBaseURL)
 	}
+	if cfg.LifecycleLockFile != "/run/controlplane.lock" {
+		t.Fatalf("LifecycleLockFile = %q", cfg.LifecycleLockFile)
+	}
+	wantProtected := []string{"@cashier:stage.telecrypt.io", "@janitor:stage.telecrypt.io"}
+	if !slices.Equal(cfg.ProtectedMXIDs, wantProtected) {
+		t.Fatalf("ProtectedMXIDs = %v, want %v", cfg.ProtectedMXIDs, wantProtected)
+	}
+
 	t.Setenv("SERVER_NAME", "telecrypt.io")
 	t.Setenv("BILLING_ENVIRONMENT", "test")
 	cfg, err = LoadCashier()
@@ -89,6 +98,11 @@ func TestLoadCashierRejectsInvalidInputs(t *testing.T) {
 	if _, err := LoadCashier(); err == nil || !strings.Contains(err.Error(), "deployment profile") {
 		t.Fatalf("expected unsupported server profile error, got %v", err)
 	}
+	setCashierEnv(t)
+	t.Setenv("LIFECYCLE_LOCK_FILE", "/run/bad path")
+	if _, err := LoadCashier(); err == nil {
+		t.Fatal("expected whitespace LIFECYCLE_LOCK_FILE error")
+	}
 }
 
 func TestLoadJanitorValidAndOptionalMail(t *testing.T) {
@@ -98,6 +112,8 @@ func TestLoadJanitorValidAndOptionalMail(t *testing.T) {
 	t.Setenv("MAS_ADMIN_CLIENT_SECRET", "mas-secret")
 	t.Setenv("SYNAPSE_ADMIN_URL", "http://127.0.0.1:8008")
 	t.Setenv("SYNAPSE_ADMIN_TOKEN", "syt_admin_token")
+	t.Setenv("PROTECTED_LOCALPARTS", "cashier,janitor,_livekit_jwt")
+	t.Setenv("LIFECYCLE_LOCK_FILE", "/run/controlplane.lock")
 	t.Setenv("OPERATOR_EMAIL", "")
 	t.Setenv("SMTP_HOST", "")
 	t.Setenv("SMTP_USERNAME", "")
@@ -108,8 +124,8 @@ func TestLoadJanitorValidAndOptionalMail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadJanitor without mail: %v", err)
 	}
-	if len(cfg.ProtectedMXIDs) == 0 {
-		t.Fatal("expected default protected MXIDs")
+	if len(cfg.ProtectedMXIDs) != 3 || cfg.LifecycleLockFile != "/run/controlplane.lock" {
+		t.Fatalf("unexpected janitor config: protected=%v lock=%q", cfg.ProtectedMXIDs, cfg.LifecycleLockFile)
 	}
 	t.Setenv("OPERATOR_EMAIL", "ops@telecrypt.io")
 	if _, err := LoadJanitor(); err == nil {

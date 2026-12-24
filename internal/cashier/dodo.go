@@ -5,14 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/TeleCrypt-io/controlplane/internal/httpdiag"
-	"github.com/TeleCrypt-io/controlplane/internal/jsonbody"
+	"github.com/TeleCrypt-io/controlplane/internal/httpx"
 )
 
 // ErrDodoNotFound reports a missing Dodo resource (404).
@@ -26,9 +25,12 @@ type DodoSubscription struct {
 }
 
 type DodoPayment struct {
-	PaymentID      string `json:"payment_id"`
-	SubscriptionID string `json:"subscription_id"`
-	Status         string `json:"status"`
+	PaymentID      string    `json:"payment_id"`
+	SubscriptionID string    `json:"subscription_id"`
+	Status         string    `json:"status"`
+	TotalAmount    int64     `json:"total_amount"`
+	RefundStatus   string    `json:"refund_status"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 type DodoClient struct {
@@ -38,22 +40,10 @@ type DodoClient struct {
 }
 
 func NewDodoClient(baseURL, apiKey string) *DodoClient {
-	const timeout = 15 * time.Second
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	transport.ResponseHeaderTimeout = timeout
-	transport.TLSHandshakeTimeout = timeout
-	transport.DialContext = (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).DialContext
 	return &DodoClient{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		apiKey:  apiKey,
-		httpClient: &http.Client{
-			Timeout:   timeout,
-			Transport: transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return errors.New("dodo: HTTP redirects are disabled")
-			},
-		},
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		apiKey:     apiKey,
+		httpClient: httpx.NewClient(15*time.Second, "dodo"),
 	}
 }
 
@@ -82,6 +72,39 @@ func (c *DodoClient) GetPayment(ctx context.Context, paymentID string) (DodoPaym
 	return out, nil
 }
 
+const (
+	dodoPaymentsPageSize = 100
+	dodoPaymentsMaxPages = 100
+)
+
+// ListSubscriptionPayments lists succeeded payments for subscriptionID so Cashier verifies
+// authoritative positive payment and durable refund status with zero billing database.
+func (c *DodoClient) ListSubscriptionPayments(ctx context.Context, subscriptionID string) ([]DodoPayment, error) {
+	if strings.TrimSpace(subscriptionID) == "" {
+		return nil, errors.New("dodo: empty subscription_id")
+	}
+	var all []DodoPayment
+	for page := range dodoPaymentsMaxPages {
+		q := url.Values{
+			"subscription_id": {subscriptionID},
+			"status":          {"succeeded"},
+			"page_size":       {strconv.Itoa(dodoPaymentsPageSize)},
+			"page_number":     {strconv.Itoa(page)},
+		}
+		var resp struct {
+			Items []DodoPayment `json:"items"`
+		}
+		if err := c.get(ctx, "/payments?"+q.Encode(), &resp); err != nil {
+			return nil, err
+		}
+		all = append(all, resp.Items...)
+		if len(resp.Items) < dodoPaymentsPageSize {
+			return all, nil
+		}
+	}
+	return nil, errors.New("dodo: subscription payments exceeded pagination limit")
+}
+
 func (c *DodoClient) get(ctx context.Context, path string, out any) (resultErr error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
 	if err != nil {
@@ -90,20 +113,20 @@ func (c *DodoClient) get(ctx context.Context, path string, out any) (resultErr e
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return httpdiag.WrapCause("dodo GET", err)
+		return httpx.WrapCause("dodo GET", err)
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		body, readErr, closeErr := httpdiag.ReadAndClose(resp.Body)
-		return errors.Join(ErrDodoNotFound, httpdiag.NewResponseError("dodo GET", resp.StatusCode, body, readErr, closeErr))
+		body, readErr, closeErr := httpx.ReadAndClose(resp.Body)
+		return errors.Join(ErrDodoNotFound, httpx.NewResponseError("dodo GET", resp.StatusCode, body, readErr, closeErr))
 	}
 	if resp.StatusCode != http.StatusOK {
-		body, readErr, closeErr := httpdiag.ReadAndClose(resp.Body)
-		return httpdiag.NewResponseError("dodo GET", resp.StatusCode, body, readErr, closeErr)
+		body, readErr, closeErr := httpx.ReadAndClose(resp.Body)
+		return httpx.NewResponseError("dodo GET", resp.StatusCode, body, readErr, closeErr)
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
-			resultErr = errors.Join(resultErr, httpdiag.WrapCause("dodo close body", closeErr))
+			resultErr = errors.Join(resultErr, httpx.WrapCause("dodo close body", closeErr))
 		}
 	}()
-	return jsonbody.Decode(resp.Body, out)
+	return httpx.Decode(resp.Body, out)
 }

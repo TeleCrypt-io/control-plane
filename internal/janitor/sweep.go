@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/TeleCrypt-io/controlplane/internal/httpdiag"
+	"github.com/TeleCrypt-io/controlplane/internal/httpx"
 	"github.com/TeleCrypt-io/controlplane/internal/masadmin"
 	"github.com/TeleCrypt-io/controlplane/internal/synapseadmin"
 	"github.com/TeleCrypt-io/controlplane/internal/team"
@@ -24,13 +24,15 @@ const (
 )
 
 type Config struct {
-	ServerName     string
-	OperatorEmail  string
-	ProtectedMXIDs []string
+	ServerName        string
+	OperatorEmail     string
+	ProtectedMXIDs    []string
+	LifecycleLockFile string
 }
 
 type MASClient interface {
 	ListUsers(context.Context) ([]masadmin.User, error)
+	GetUserByUsername(context.Context, string) (masadmin.User, error)
 	LockUser(context.Context, string) error
 	UnlockUser(context.Context, string) error
 	DeactivateUser(context.Context, string) error
@@ -40,6 +42,7 @@ type SynapseClient interface {
 	ReadUser(context.Context, string) (synapseadmin.User, error)
 	SetUserType(context.Context, string, string) error
 	ReadGlobalAccountData(context.Context, string, string) (map[string]any, error)
+	ListUsersWithMedia(context.Context) (map[string]int, error)
 	DeleteAllMedia(context.Context, string) error
 }
 
@@ -66,11 +69,12 @@ func NewLifecycleSweeper(mas MASClient, synapse SynapseClient, mailer Mailer, cf
 }
 
 // Sweep applies due unpaid billing locks (48h), due permanent removals (90d continuous
-// billing_locked), and sends the rolling 24-hour signup digest when configured.
+// billing_locked), purges leftover media owned by deactivated non-protected accounts,
+// and sends the rolling 24-hour signup digest when configured.
 func (s *Sweeper) Sweep(ctx context.Context) error {
 	users, err := s.mas.ListUsers(ctx)
 	if err != nil {
-		return httpdiag.WrapCause("janitor: list users failed", err)
+		return httpx.WrapCause("janitor: list users failed", err)
 	}
 	var failures error
 	failures = errors.Join(failures, s.sweepLifecycle(ctx, users))
@@ -83,15 +87,27 @@ func (s *Sweeper) Sweep(ctx context.Context) error {
 func (s *Sweeper) sweepLifecycle(ctx context.Context, users []masadmin.User) error {
 	now := s.now()
 	var failures error
+	mediaUsers, err := s.synapse.ListUsersWithMedia(ctx)
+	if err != nil {
+		failures = errors.Join(failures, fmt.Errorf("janitor: list users with media: %w", err))
+		mediaUsers = nil
+	}
+	checkedMXIDs := make(map[string]struct{}, len(users))
 	for _, user := range users {
 		if ctx.Err() != nil {
 			return errors.Join(failures, ctx.Err())
 		}
-		if user.DeactivatedAt != nil {
-			continue
-		}
 		mxid := s.mxid(user.Username)
 		if mxid == "" || slices.Contains(s.cfg.ProtectedMXIDs, mxid) {
+			continue
+		}
+		checkedMXIDs[mxid] = struct{}{}
+		hasMedia := mediaUsers[mxid] > 0
+
+		if user.DeactivatedAt != nil {
+			if hasMedia {
+				failures = errors.Join(failures, s.reconcileUserLocked(ctx, user.Username, mxid, true))
+			}
 			continue
 		}
 		synUser, err := s.synapse.ReadUser(ctx, mxid)
@@ -102,73 +118,161 @@ func (s *Sweeper) sweepLifecycle(ctx context.Context, users []masadmin.User) err
 			failures = errors.Join(failures, fmt.Errorf("janitor: read synapse user %s: %w", mxid, err))
 			continue
 		}
-		if synUser.Admin || synUser.Deactivated || synUser.Erased {
+		if synUser.Admin {
 			continue
 		}
+		if synUser.Deactivated {
+			if hasMedia {
+				failures = errors.Join(failures, s.reconcileUserLocked(ctx, user.Username, mxid, true))
+			}
+			continue
+		}
+		if synUser.Erased {
+			continue
+		}
+		needsReconcile := synUser.UserType == team.BillingLockedUserType ||
+			(user.LockedAt == nil && !now.Before(user.CreatedAt.Add(unpaidLockDelay)) && isUnpaidFreeUserType(synUser.UserType))
+		if needsReconcile {
+			failures = errors.Join(failures, s.reconcileUserLocked(ctx, user.Username, mxid, hasMedia))
+		}
+	}
 
+	// Purge leftover media for any deactivated Synapse account not returned by MAS ListUsers.
+	for mxid, count := range mediaUsers {
+		if ctx.Err() != nil {
+			return errors.Join(failures, ctx.Err())
+		}
+		if count <= 0 || slices.Contains(s.cfg.ProtectedMXIDs, mxid) {
+			continue
+		}
+		if _, seen := checkedMXIDs[mxid]; seen {
+			continue
+		}
+		synUser, err := s.synapse.ReadUser(ctx, mxid)
+		if errors.Is(err, synapseadmin.ErrUserNotFound) {
+			continue
+		}
+		if err != nil {
+			failures = errors.Join(failures, fmt.Errorf("janitor: read synapse user %s: %w", mxid, err))
+			continue
+		}
+		if !synUser.Deactivated || synUser.Admin {
+			continue
+		}
+		failures = errors.Join(failures, s.purgeDeactivatedMediaLocked(ctx, mxid))
+	}
+	return failures
+}
+
+// reconcileUserLocked acquires the shared Cashier/Janitor lifecycle lock and re-reads current
+// MAS, Synapse, and mutual-team state before executing any lock, unlock, or destructive action.
+func (s *Sweeper) reconcileUserLocked(ctx context.Context, username, mxid string, hasOrphanMedia bool) error {
+	return httpx.WithFileLock(ctx, s.cfg.LifecycleLockFile, func() error {
+		user, err := s.mas.GetUserByUsername(ctx, username)
+		if errors.Is(err, masadmin.ErrUserNotFound) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("janitor: reread mas user %s: %w", mxid, err)
+		}
+		synUser, err := s.synapse.ReadUser(ctx, mxid)
+		if errors.Is(err, synapseadmin.ErrUserNotFound) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("janitor: reread synapse user %s: %w", mxid, err)
+		}
+		if synUser.Admin {
+			return nil
+		}
+		if user.DeactivatedAt != nil || synUser.Deactivated {
+			if hasOrphanMedia {
+				if err := s.synapse.DeleteAllMedia(ctx, mxid); err != nil {
+					return fmt.Errorf("janitor: purge deactivated media %s: %w", mxid, err)
+				}
+			}
+			return nil
+		}
+		if synUser.Erased {
+			return nil
+		}
+
+		now := s.now()
 		// Case 1: Accounts currently marked billing_locked.
-		// Re-check paid team membership first so recovered or newly added team members are
-		// unlocked instead of remaining locked or being permanently removed at 90 days.
 		if synUser.UserType == team.BillingLockedUserType {
 			inPaidTeam, err := s.isMutualPaidTeamMember(ctx, mxid)
 			if err != nil {
-				failures = errors.Join(failures, fmt.Errorf("janitor: check team %s: %w", mxid, err))
-				continue
+				return fmt.Errorf("janitor: check team %s: %w", mxid, err)
 			}
 			if inPaidTeam {
 				// Unlock MAS before clearing billing_locked so a transient MAS error stays retryable.
 				if user.LockedAt != nil {
 					if err := s.mas.UnlockUser(ctx, user.ID); err != nil && !errors.Is(err, masadmin.ErrUserNotFound) {
-						failures = errors.Join(failures, fmt.Errorf("janitor: unlock %s: %w", mxid, err))
-						continue
+						return fmt.Errorf("janitor: unlock %s: %w", mxid, err)
 					}
 				}
 				if err := s.synapse.SetUserType(ctx, mxid, team.UserTypeFree); err != nil {
-					failures = errors.Join(failures, fmt.Errorf("janitor: clear billing_locked %s: %w", mxid, err))
+					return fmt.Errorf("janitor: clear billing_locked %s: %w", mxid, err)
 				}
-				continue
+				return nil
 			}
 			if user.LockedAt != nil && !now.Before(user.LockedAt.Add(removalLockDelay)) {
 				// Delete Synapse media before deactivating MAS so a transient Synapse error stays retryable.
 				if err := s.synapse.DeleteAllMedia(ctx, mxid); err != nil {
-					failures = errors.Join(failures, fmt.Errorf("janitor: delete media %s: %w", mxid, err))
-					continue
+					return fmt.Errorf("janitor: delete media %s: %w", mxid, err)
 				}
 				if err := s.mas.DeactivateUser(ctx, user.ID); err != nil && !errors.Is(err, masadmin.ErrUserNotFound) {
-					failures = errors.Join(failures, fmt.Errorf("janitor: deactivate %s: %w", mxid, err))
+					return fmt.Errorf("janitor: deactivate %s: %w", mxid, err)
 				}
-				continue
+				return nil
 			}
 			// Retry an interrupted MAS lock when billing_locked was set in Synapse but LockedAt is nil.
 			if user.LockedAt == nil && !now.Before(user.CreatedAt.Add(unpaidLockDelay)) {
 				if err := s.mas.LockUser(ctx, user.ID); err != nil {
-					failures = errors.Join(failures, fmt.Errorf("janitor: lock %s: %w", mxid, err))
+					return fmt.Errorf("janitor: lock %s: %w", mxid, err)
 				}
 			}
-			continue
+			return nil
 		}
 
 		// Case 2: 48h unpaid account (not paid owner, not mutual-consent team member) -> billing_locked + MAS lock.
 		if user.LockedAt == nil && !now.Before(user.CreatedAt.Add(unpaidLockDelay)) && isUnpaidFreeUserType(synUser.UserType) {
 			inPaidTeam, err := s.isMutualPaidTeamMember(ctx, mxid)
 			if err != nil {
-				failures = errors.Join(failures, fmt.Errorf("janitor: check team %s: %w", mxid, err))
-				continue
+				return fmt.Errorf("janitor: check team %s: %w", mxid, err)
 			}
 			if inPaidTeam {
-				continue
+				return nil
 			}
 			// Mark billing_locked in Synapse first so MAS lock is unambiguously billing-owned.
 			if err := s.synapse.SetUserType(ctx, mxid, team.BillingLockedUserType); err != nil {
-				failures = errors.Join(failures, fmt.Errorf("janitor: mark billing_locked %s: %w", mxid, err))
-				continue
+				return fmt.Errorf("janitor: mark billing_locked %s: %w", mxid, err)
 			}
 			if err := s.mas.LockUser(ctx, user.ID); err != nil {
-				failures = errors.Join(failures, fmt.Errorf("janitor: lock %s: %w", mxid, err))
+				return fmt.Errorf("janitor: lock %s: %w", mxid, err)
 			}
 		}
-	}
-	return failures
+		return nil
+	})
+}
+
+func (s *Sweeper) purgeDeactivatedMediaLocked(ctx context.Context, mxid string) error {
+	return httpx.WithFileLock(ctx, s.cfg.LifecycleLockFile, func() error {
+		synUser, err := s.synapse.ReadUser(ctx, mxid)
+		if errors.Is(err, synapseadmin.ErrUserNotFound) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("janitor: reread synapse user %s: %w", mxid, err)
+		}
+		if !synUser.Deactivated || synUser.Admin {
+			return nil
+		}
+		if err := s.synapse.DeleteAllMedia(ctx, mxid); err != nil {
+			return fmt.Errorf("janitor: purge deactivated media %s: %w", mxid, err)
+		}
+		return nil
+	})
 }
 
 func (s *Sweeper) isMutualPaidTeamMember(ctx context.Context, memberMXID string) (bool, error) {
@@ -233,7 +337,7 @@ func (s *Sweeper) sweepDigest(ctx context.Context, users []masadmin.User) error 
 		fmt.Fprintf(&body, "%s  created %s\r\n", s.mxid(user.Username), user.CreatedAt.Format(time.RFC3339))
 	}
 	if err := s.mailer.Send(ctx, s.cfg.OperatorEmail, fmt.Sprintf("TeleCrypt.io: %d new sign-up(s)", len(candidates)), body.String()); err != nil {
-		return httpdiag.WrapCause("notification delivery failed", err)
+		return httpx.WrapCause("notification delivery failed", err)
 	}
 	return nil
 }

@@ -107,8 +107,31 @@ describe("plan helpers", () => {
     await expect(readTeamAccountData("https://backend.telecrypt.io", session)).rejects.toBeInstanceOf(SessionExpiredError);
   });
 
-  it("revokes both refresh and access tokens on logout", async () => {
-    installSessionStorage();
+  it("revokes both refresh and access tokens on logout and retains session when revocation fails", async () => {
+    const store = installSessionStorage();
+    const session: Session = {
+      userId: "@alice:telecrypt.io",
+      accessToken: "acc-1",
+      refreshToken: "ref-1",
+      clientId: "cid",
+      issuer: "https://backend.telecrypt.io/",
+      revocationEndpoint: "https://backend.telecrypt.io/oauth2/revoke",
+    };
+
+    // Failure retains local session so user can retry or choose local sign-out.
+    store.set("telecrypt-plan:session", JSON.stringify(session));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("server error", { status: 502 })),
+    );
+    await expect(logout(session)).rejects.toThrow(/502/);
+    expect(store.has("telecrypt-plan:session")).toBe(true);
+
+    // Missing revocation endpoint also fails closed and retains local session.
+    await expect(logout({ ...session, revocationEndpoint: undefined })).rejects.toThrow(/unavailable/i);
+    expect(store.has("telecrypt-plan:session")).toBe(true);
+
+    // Successful revocation clears local session after revoking both tokens.
     const calls: string[] = [];
     vi.stubGlobal(
       "fetch",
@@ -117,23 +140,38 @@ describe("plan helpers", () => {
         return new Response("", { status: 200 });
       }),
     );
-    await logout({
-      userId: "@alice:telecrypt.io",
-      accessToken: "acc-1",
-      refreshToken: "ref-1",
-      clientId: "cid",
-      issuer: "https://backend.telecrypt.io/",
-      revocationEndpoint: "https://backend.telecrypt.io/oauth2/revoke",
-    });
+    await logout(session);
     expect(calls).toHaveLength(2);
     expect(calls.some((c) => c.includes("token=ref-1"))).toBe(true);
     expect(calls.some((c) => c.includes("token=acc-1"))).toBe(true);
+    expect(store.has("telecrypt-plan:session")).toBe(false);
   });
 
-  it("enforces allowed deployment profiles and rejects stage+live", () => {
+  it("enforces allowed deployment profiles, https portal URL, and rejects stage+live", () => {
     expect(loadConfig({ VITE_SERVER_NAME: "stage.telecrypt.io", VITE_BILLING_ENVIRONMENT: "test" }).billingEnvironment).toBe("test");
     expect(loadConfig({ VITE_SERVER_NAME: "telecrypt.io", VITE_BILLING_ENVIRONMENT: "test" }).billingEnvironment).toBe("test");
     expect(loadConfig({ VITE_SERVER_NAME: "telecrypt.io", VITE_BILLING_ENVIRONMENT: "live" }).billingEnvironment).toBe("live");
+    expect(
+      loadConfig({
+        VITE_SERVER_NAME: "telecrypt.io",
+        VITE_BILLING_ENVIRONMENT: "test",
+        VITE_DODO_PORTAL_URL: "https://test.customer.dodopayments.com/login/bus_123",
+      }).dodoPortalUrl,
+    ).toBe("https://test.customer.dodopayments.com/login/bus_123");
+    expect(() =>
+      loadConfig({
+        VITE_SERVER_NAME: "telecrypt.io",
+        VITE_BILLING_ENVIRONMENT: "test",
+        VITE_DODO_PORTAL_URL: "javascript:alert(1)",
+      }),
+    ).toThrow(/https/i);
+    expect(() =>
+      loadConfig({
+        VITE_SERVER_NAME: "telecrypt.io",
+        VITE_BILLING_ENVIRONMENT: "test",
+        VITE_DODO_PORTAL_URL: "http://insecure.example/login",
+      }),
+    ).toThrow(/https/i);
     expect(() => loadConfig({ VITE_SERVER_NAME: "stage.telecrypt.io", VITE_BILLING_ENVIRONMENT: "live" })).toThrow(/profile/i);
     expect(() => loadConfig({ VITE_SERVER_NAME: "example.invalid", VITE_BILLING_ENVIRONMENT: "test" })).toThrow(/profile/i);
   });

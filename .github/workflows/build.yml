@@ -169,6 +169,7 @@ jobs:
             --env DODO_API_KEY=smoke-dodo-key --env DODO_WEBHOOK_SECRET="$smoke_secret" \
             --env DODO_PRODUCT_ID_TEAM=pdt_team --env DODO_PRODUCT_ID_BUSINESS=pdt_business \
             --env DODO_PRODUCT_ID_BUSINESS_PLUS=pdt_business_plus --env DODO_PRODUCT_ID_MAX=pdt_max \
+            --env PROTECTED_LOCALPARTS=cashier,cashier-admin,janitor,_livekit_jwt,registration \
             "$IMAGE_REF" /cashier
           healthy=false
           for _ in $(seq 1 30); do

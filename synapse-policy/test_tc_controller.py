@@ -324,6 +324,48 @@ async def test_02_live_team_storage_quota_and_delete_recovery(f):
                 OWNER, TEAM_ACCOUNT_DATA_TYPE, {"members": [MEMBER1, MEMBER2, MEMBER3]}
             )
 
+        # Deactivated mutual member's remaining media bytes MUST still count toward OWNER's quota until purged,
+        # while the deactivated member itself cannot upload.
+        m_deact = await f.upload(MEMBER1, b"d" * 45)
+        orig_get_userinfo_inner = f.api.get_userinfo_by_id
+
+        async def deactivated_member(uid):
+            info = await orig_get_userinfo_inner(uid)
+            if uid == MEMBER1 and info is not None:
+                return type(
+                    "FakeInfo",
+                    (),
+                    {"user_type": info.user_type, "is_deactivated": True, "locked": False, "suspended": False},
+                )()
+            return info
+
+        try:
+            with patch.object(f.api, "get_userinfo_by_id", side_effect=deactivated_member):
+                assert not await callback(MEMBER1, 1)
+                assert await callback(OWNER, 5)
+                assert not await callback(OWNER, 6)
+
+            # A member lookup failure mid-team-resolution MUST fail closed (never undercount quota).
+            async def failing_member_lookup(uid):
+                if uid == MEMBER1:
+                    raise RuntimeError("transient db error")
+                return await orig_get_userinfo_inner(uid)
+
+            with patch.object(f.api, "get_userinfo_by_id", side_effect=failing_member_lookup):
+                assert not await callback(OWNER, 1)
+
+            orig_get_global = f.api.account_data_manager.get_global
+
+            async def failing_member_account_data(uid, data_type):
+                if uid == MEMBER1:
+                    raise RuntimeError("transient account_data error")
+                return await orig_get_global(uid, data_type)
+
+            with patch.object(f.api.account_data_manager, "get_global", side_effect=failing_member_account_data):
+                assert not await callback(OWNER, 1)
+        finally:
+            await f.module._delete_media(m_deact)
+
     # Deactivated paid owner cannot upload or entitle mutual team members.
     orig_get_userinfo = f.api.get_userinfo_by_id
 

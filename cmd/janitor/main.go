@@ -42,17 +42,19 @@ func run() error {
 	var mailer janitor.Mailer
 	if cfg.OperatorEmail != "" {
 		mailer = &janitor.SMTPMailer{
-			Host:     cfg.SMTPHost,
-			Port:     janitorSMTPPort,
-			Username: cfg.SMTPUsername,
-			Password: cfg.SMTPPassword,
-			From:     cfg.SMTPFrom,
+			Host:      cfg.SMTPHost,
+			Port:      janitorSMTPPort,
+			HelloHost: cfg.ServerName,
+			Username:  cfg.SMTPUsername,
+			Password:  cfg.SMTPPassword,
+			From:      cfg.SMTPFrom,
 		}
 	}
 	sweeper := janitor.NewLifecycleSweeper(masClient, synapseClient, mailer, janitor.Config{
-		ServerName:     cfg.ServerName,
-		OperatorEmail:  cfg.OperatorEmail,
-		ProtectedMXIDs: cfg.ProtectedMXIDs,
+		ServerName:        cfg.ServerName,
+		OperatorEmail:     cfg.OperatorEmail,
+		ProtectedMXIDs:    cfg.ProtectedMXIDs,
+		LifecycleLockFile: cfg.LifecycleLockFile,
 	})
 
 	if err := sweeper.Sweep(ctx); err != nil {

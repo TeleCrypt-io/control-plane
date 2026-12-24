@@ -7,14 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/TeleCrypt-io/controlplane/internal/httpdiag"
-	"github.com/TeleCrypt-io/controlplane/internal/jsonbody"
+	"github.com/TeleCrypt-io/controlplane/internal/httpx"
 	"github.com/TeleCrypt-io/controlplane/internal/team"
 )
 
@@ -48,22 +47,10 @@ type Client struct {
 }
 
 func NewClient(baseURL, adminToken string) *Client {
-	const timeout = 15 * time.Second
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	transport.ResponseHeaderTimeout = timeout
-	transport.TLSHandshakeTimeout = timeout
-	transport.DialContext = (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).DialContext
 	return &Client{
 		baseURL:    strings.TrimRight(baseURL, "/"),
 		adminToken: adminToken,
-		httpClient: &http.Client{
-			Timeout:   timeout,
-			Transport: transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return errors.New("synapseadmin: HTTP redirects are disabled")
-			},
-		},
+		httpClient: httpx.NewClient(15*time.Second, "synapseadmin"),
 	}
 }
 
@@ -117,6 +104,7 @@ func (c *Client) SetUserType(ctx context.Context, mxid, userType string) error {
 const (
 	defaultJSONLimitBytes int64 = 1 << 20
 	accountDataLimitBytes int64 = 16 << 20
+	mediaStatsLimit             = 1000
 )
 
 // ReadGlobalAccountData reads one global Matrix account_data entry for mxid.
@@ -179,6 +167,67 @@ func (c *Client) BindExternalID(ctx context.Context, mxid, provider, externalID 
 	}, nil)
 }
 
+// ListUsersWithMedia returns every local user who currently owns at least one local media item,
+// mapped to their media count, paging through Synapse's media statistics endpoint.
+func (c *Client) ListUsersWithMedia(ctx context.Context) (map[string]int, error) {
+	out := map[string]int{}
+	from := ""
+	seenTokens := map[string]struct{}{}
+	for {
+		path := fmt.Sprintf("/_synapse/admin/v1/statistics/users/media?limit=%d", mediaStatsLimit)
+		if from != "" {
+			path += "&from=" + url.QueryEscape(from)
+		}
+		var page struct {
+			Users []struct {
+				UserID     string `json:"user_id"`
+				MediaCount int    `json:"media_count"`
+			} `json:"users"`
+			NextToken any `json:"next_token"`
+		}
+		if err := c.doJSONLimit(ctx, http.MethodGet, path, nil, &page, accountDataLimitBytes); err != nil {
+			return nil, err
+		}
+		for _, entry := range page.Users {
+			if entry.UserID != "" && entry.MediaCount > 0 {
+				out[entry.UserID] = entry.MediaCount
+			}
+		}
+		next, hasNext, err := formatPaginationToken(page.NextToken)
+		if err != nil {
+			return nil, err
+		}
+		if !hasNext {
+			return out, nil
+		}
+		if next == from {
+			return nil, errors.New("synapseadmin: media statistics returned a non-progressing next_token")
+		}
+		if _, seen := seenTokens[next]; seen {
+			return nil, errors.New("synapseadmin: media statistics returned a cyclic next_token")
+		}
+		seenTokens[next] = struct{}{}
+		from = next
+	}
+}
+
+func formatPaginationToken(raw any) (string, bool, error) {
+	if raw == nil {
+		return "", false, nil
+	}
+	switch v := raw.(type) {
+	case float64:
+		return strconv.FormatInt(int64(v), 10), true, nil
+	case string:
+		if v == "" {
+			return "", false, nil
+		}
+		return v, true, nil
+	default:
+		return "", false, errors.New("synapseadmin: unexpected next_token type")
+	}
+}
+
 // DeleteAllMedia removes all local media owned by mxid via Synapse's paginated admin endpoint.
 func (c *Client) DeleteAllMedia(ctx context.Context, mxid string) error {
 	for {
@@ -228,30 +277,30 @@ func (c *Client) doJSONLimit(ctx context.Context, method, path string, reqBody a
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return httpdiag.WrapCause("synapseadmin "+method, err)
+		return httpx.WrapCause("synapseadmin "+method, err)
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		body, readErr, closeErr := httpdiag.ReadAndClose(resp.Body)
-		return errors.Join(ErrUserNotFound, httpdiag.NewResponseError("synapseadmin "+method, resp.StatusCode, body, readErr, closeErr))
+		body, readErr, closeErr := httpx.ReadAndClose(resp.Body)
+		return errors.Join(ErrUserNotFound, httpx.NewResponseError("synapseadmin "+method, resp.StatusCode, body, readErr, closeErr))
 	}
 	if resp.StatusCode == http.StatusConflict {
-		body, readErr, closeErr := httpdiag.ReadAndClose(resp.Body)
-		return errors.Join(ErrExternalIDConflict, httpdiag.NewResponseError("synapseadmin "+method, resp.StatusCode, body, readErr, closeErr))
+		body, readErr, closeErr := httpx.ReadAndClose(resp.Body)
+		return errors.Join(ErrExternalIDConflict, httpx.NewResponseError("synapseadmin "+method, resp.StatusCode, body, readErr, closeErr))
 	}
 	if resp.StatusCode != http.StatusOK {
-		body, readErr, closeErr := httpdiag.ReadAndClose(resp.Body)
-		return httpdiag.NewResponseError("synapseadmin "+method, resp.StatusCode, body, readErr, closeErr)
+		body, readErr, closeErr := httpx.ReadAndClose(resp.Body)
+		return httpx.NewResponseError("synapseadmin "+method, resp.StatusCode, body, readErr, closeErr)
 	}
 	if respOut == nil {
-		readErr, closeErr := httpdiag.DrainAndClose(resp.Body)
+		readErr, closeErr := httpx.DrainAndClose(resp.Body)
 		return errors.Join(readErr, closeErr)
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
-			resultErr = errors.Join(resultErr, httpdiag.WrapCause("synapseadmin close body", closeErr))
+			resultErr = errors.Join(resultErr, httpx.WrapCause("synapseadmin close body", closeErr))
 		}
 	}()
-	return jsonbody.DecodeLimit(resp.Body, respOut, maxBytes)
+	return httpx.DecodeLimit(resp.Body, respOut, maxBytes)
 }
 
 func truthyFlag(v any) bool {

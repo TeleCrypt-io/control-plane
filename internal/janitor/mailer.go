@@ -20,7 +20,7 @@ import (
 // requires a working CA trust store in the runtime environment — see the Dockerfile's
 // ca-certificates note (scratch has none by default).
 type SMTPMailer struct {
-	Host, Port, Username, Password, From string
+	Host, Port, HelloHost, Username, Password, From string
 	// tlsConfig, when non-nil, overrides the default TLS config used for STARTTLS.
 	// Production code leaves this nil; tests use it to skip certificate verification
 	// for self-signed test certificates.
@@ -63,7 +63,11 @@ func (m *SMTPMailer) Send(ctx context.Context, to, subject, body string) (result
 		}
 	}()
 
-	if err := client.Hello("telecrypt.io"); err != nil {
+	helloHost := m.HelloHost
+	if helloHost == "" {
+		helloHost = "telecrypt.io"
+	}
+	if err := client.Hello(helloHost); err != nil {
 		return fmt.Errorf("smtp hello: %w", err)
 	}
 

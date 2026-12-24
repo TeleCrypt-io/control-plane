@@ -6,15 +6,14 @@ func TestPaidTierAndUserTypes(t *testing.T) {
 	for _, tc := range []struct {
 		userType string
 		seats    int
-		bytes    int64
 	}{
-		{"team", 3, 5_000_000_000},
-		{"business", 10, 25_000_000_000},
-		{"business_plus", 25, 100_000_000_000},
-		{"max", 100, 1_000_000_000_000},
+		{"team", 3},
+		{"business", 10},
+		{"business_plus", 25},
+		{"max", 100},
 	} {
 		tier, ok := PaidTier(tc.userType)
-		if !ok || tier.SeatLimit != tc.seats || tier.StorageBytes != tc.bytes {
+		if !ok || tier.SeatLimit != tc.seats {
 			t.Fatalf("PaidTier(%q) = %+v, %v", tc.userType, tier, ok)
 		}
 		if !ValidUserType(tc.userType) {

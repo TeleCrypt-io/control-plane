@@ -18,8 +18,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/TeleCrypt-io/controlplane/internal/httpdiag"
-	"github.com/TeleCrypt-io/controlplane/internal/jsonbody"
+	"github.com/TeleCrypt-io/controlplane/internal/httpx"
 )
 
 // ErrUserNotFound reports a MAS account that does not exist (404).
@@ -27,7 +26,7 @@ var ErrUserNotFound = errors.New("masadmin: user not found")
 
 func appendResponseBodyCloseError(result *error, body io.ReadCloser) {
 	if closeErr := body.Close(); closeErr != nil {
-		*result = errors.Join(*result, httpdiag.WrapCause("masadmin response body close", closeErr))
+		*result = errors.Join(*result, httpx.WrapCause("masadmin response body close", closeErr))
 	}
 }
 
@@ -68,7 +67,7 @@ func NewClient(baseURL, clientID, clientSecret string) *Client {
 		baseURL:      strings.TrimRight(baseURL, "/"),
 		clientID:     clientID,
 		clientSecret: clientSecret,
-		httpClient:   &http.Client{Timeout: 30 * time.Second, Transport: noProxyTransport(), CheckRedirect: rejectRedirects},
+		httpClient:   httpx.NewClient(30*time.Second, "masadmin"),
 	}
 }
 
@@ -117,7 +116,7 @@ func (c *Client) token(ctx context.Context) (token string, resultErr error) {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int    `json:"expires_in"`
 	}
-	if err := jsonbody.Decode(resp.Body, &out); err != nil {
+	if err := httpx.Decode(resp.Body, &out); err != nil {
 		return "", fmt.Errorf("masadmin: decode token response: %w", err)
 	}
 	if out.AccessToken == "" {
@@ -297,8 +296,8 @@ func (c *Client) changeUserState(ctx context.Context, userID, action string, bod
 		return userAttrs{}, masadminTransportError("masadmin: "+action+" user", err)
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		body, readErr, closeErr := httpdiag.ReadAndClose(resp.Body)
-		return userAttrs{}, errors.Join(fmt.Errorf("masadmin: %s user: %w", action, ErrUserNotFound), httpdiag.NewResponseError("masadmin: "+action+" user not-found response", resp.StatusCode, body, readErr, closeErr))
+		body, readErr, closeErr := httpx.ReadAndClose(resp.Body)
+		return userAttrs{}, errors.Join(fmt.Errorf("masadmin: %s user: %w", action, ErrUserNotFound), httpx.NewResponseError("masadmin: "+action+" user not-found response", resp.StatusCode, body, readErr, closeErr))
 	}
 	if resp.StatusCode != http.StatusOK {
 		return userAttrs{}, responseError("masadmin: "+action+" user", resp)
@@ -307,7 +306,7 @@ func (c *Client) changeUserState(ctx context.Context, userID, action string, bod
 	var out struct {
 		Data resource[userAttrs] `json:"data"`
 	}
-	if err := jsonbody.Decode(resp.Body, &out); err != nil {
+	if err := httpx.Decode(resp.Body, &out); err != nil {
 		return userAttrs{}, fmt.Errorf("masadmin: decode %s user: %w", action, err)
 	}
 	if out.Data.ID != userID || !validMASUsername(out.Data.Attributes.Username) || out.Data.Attributes.CreatedAt.IsZero() {
@@ -374,35 +373,21 @@ func (c *Client) get(ctx context.Context, path string, out any) (resultErr error
 		return masadminTransportError("masadmin: request", err)
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		body, readErr, closeErr := httpdiag.ReadAndClose(resp.Body)
-		return errors.Join(ErrUserNotFound, httpdiag.NewResponseError("masadmin not-found response", resp.StatusCode, body, readErr, closeErr))
+		body, readErr, closeErr := httpx.ReadAndClose(resp.Body)
+		return errors.Join(ErrUserNotFound, httpx.NewResponseError("masadmin not-found response", resp.StatusCode, body, readErr, closeErr))
 	}
 	if resp.StatusCode != http.StatusOK {
 		return responseError("masadmin: request", resp)
 	}
 	defer func() { appendResponseBodyCloseError(&resultErr, resp.Body) }()
-	return jsonbody.Decode(resp.Body, out)
-}
-
-func rejectRedirects(*http.Request, []*http.Request) error {
-	return errors.New("MAS admin redirects are disabled")
-}
-
-func noProxyTransport() http.RoundTripper {
-	transport, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		return &http.Transport{}
-	}
-	transport = transport.Clone()
-	transport.Proxy = nil
-	return transport
+	return httpx.Decode(resp.Body, out)
 }
 
 func masadminTransportError(prefix string, err error) error {
-	return httpdiag.WrapCause(prefix, err)
+	return httpx.WrapCause(prefix, err)
 }
 
 func responseError(operation string, resp *http.Response) error {
-	body, readErr, closeErr := httpdiag.ReadAndClose(resp.Body)
-	return httpdiag.NewResponseError(operation, resp.StatusCode, body, readErr, closeErr)
+	body, readErr, closeErr := httpx.ReadAndClose(resp.Body)
+	return httpx.NewResponseError(operation, resp.StatusCode, body, readErr, closeErr)
 }

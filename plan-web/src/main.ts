@@ -2,7 +2,7 @@ import "./plan.css";
 import { loadConfig } from "./config";
 import { enforceFrameGuard } from "./frameGuard";
 import { readTeamAccountData, SessionExpiredError, writeCheckoutReference, writeTeamAccountData } from "./matrix";
-import { completeLoginIfCallback, currentRedirectUri, loadSession, logout, startLogin, type Session } from "./oidc";
+import { clearSession, completeLoginIfCallback, currentRedirectUri, loadSession, logout, startLogin, type Session } from "./oidc";
 import {
   buildStaticCheckoutUrl,
   generateCheckoutRef,
@@ -20,6 +20,7 @@ if (!enforceFrameGuard()) {
   let teamData: TeamAccountData = {};
   let statusError = "";
   let statusNotice = "";
+  let logoutFailed = false;
   let busy = false;
 
   const renderTopbar = (): HTMLElement => {
@@ -41,16 +42,23 @@ if (!enforceFrameGuard()) {
       signOutBtn.textContent = "Sign out";
       signOutBtn.disabled = busy;
       signOutBtn.onclick = async () => {
-        if (!session) return;
-        busy = true;
-        render();
-        await logout(session);
-        session = null;
-        teamData = {};
+        if (!session || busy) return;
         statusError = "";
         statusNotice = "";
-        busy = false;
+        logoutFailed = false;
+        busy = true;
         render();
+        try {
+          await logout(session);
+          session = null;
+          teamData = {};
+        } catch (err) {
+          logoutFailed = true;
+          statusError = err instanceof Error ? err.message : "Server sign-out failed.";
+        } finally {
+          busy = false;
+          render();
+        }
       };
       header.append(user, signOutBtn);
     }
@@ -144,6 +152,22 @@ if (!enforceFrameGuard()) {
       const p = document.createElement("p");
       p.className = "notice error";
       p.textContent = statusError;
+      if (logoutFailed) {
+        const forceBtn = document.createElement("button");
+        forceBtn.className = "btn btn-danger btn-sm";
+        forceBtn.style.marginLeft = "0.75rem";
+        forceBtn.textContent = "Sign out locally anyway";
+        forceBtn.onclick = () => {
+          clearSession();
+          session = null;
+          teamData = {};
+          statusError = "";
+          statusNotice = "";
+          logoutFailed = false;
+          render();
+        };
+        p.append(forceBtn);
+      }
       main.append(p);
     }
     if (statusNotice) {
@@ -257,9 +281,12 @@ if (!enforceFrameGuard()) {
     addForm.className = "add-member";
     addForm.innerHTML = `<label>Add team member Matrix ID<div><input class="tc-field" type="text" placeholder="@member:${cfg.serverName}" /><button class="btn btn-sm" type="submit">Add</button></div></label>`;
     const addInput = addForm.querySelector("input")!;
+    const addSubmit = addForm.querySelector("button")!;
+    addInput.disabled = busy;
+    addSubmit.disabled = busy;
     addForm.onsubmit = async (e) => {
       e.preventDefault();
-      if (!session) return;
+      if (!session || busy) return;
       const candidate = addInput.value.trim();
       if (!isValidLocalMXID(candidate, cfg.serverName) || candidate === session.userId) {
         statusError = `Enter a valid local Matrix ID like @user:${cfg.serverName}.`;
@@ -283,10 +310,13 @@ if (!enforceFrameGuard()) {
     joinForm.className = "add-member";
     joinForm.innerHTML = `<label>Join a paying owner's team (your consent)<div><input class="tc-field" type="text" placeholder="@owner:${cfg.serverName}" /><button class="btn btn-sm" type="submit">Save</button></div></label>`;
     const joinInput = joinForm.querySelector("input")!;
+    const joinSubmit = joinForm.querySelector("button")!;
     joinInput.value = owner;
+    joinInput.disabled = busy;
+    joinSubmit.disabled = busy;
     joinForm.onsubmit = async (e) => {
       e.preventDefault();
-      if (!session) return;
+      if (!session || busy) return;
       const candidate = joinInput.value.trim();
       if (candidate === "") {
         const next: TeamAccountData = { ...teamData };

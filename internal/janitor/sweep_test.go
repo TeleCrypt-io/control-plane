@@ -3,6 +3,8 @@ package janitor
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -14,14 +16,32 @@ import (
 
 type fakeMAS struct {
 	users       []masadmin.User
+	liveByName  map[string]masadmin.User
 	locked      []string
 	unlocked    []string
 	deactivated []string
 	failUnlock  error
 	events      *[]string
+	onGetUser   func(username string)
 }
 
 func (f *fakeMAS) ListUsers(context.Context) ([]masadmin.User, error) { return f.users, nil }
+func (f *fakeMAS) GetUserByUsername(_ context.Context, username string) (masadmin.User, error) {
+	if f.onGetUser != nil {
+		f.onGetUser(username)
+	}
+	if f.liveByName != nil {
+		if u, ok := f.liveByName[username]; ok {
+			return u, nil
+		}
+	}
+	for _, u := range f.users {
+		if u.Username == username {
+			return u, nil
+		}
+	}
+	return masadmin.User{}, masadmin.ErrUserNotFound
+}
 func (f *fakeMAS) LockUser(_ context.Context, id string) error {
 	f.locked = append(f.locked, id)
 	return nil
@@ -47,6 +67,7 @@ func (f *fakeMAS) DeactivateUser(_ context.Context, id string) error {
 type fakeSynapse struct {
 	users           map[string]synapseadmin.User
 	accountData     map[string]map[string]map[string]any
+	mediaUsers      map[string]int
 	deleted         []string
 	failDeleteMedia error
 	events          *[]string
@@ -73,6 +94,12 @@ func (f *fakeSynapse) ReadGlobalAccountData(_ context.Context, mxid, dataType st
 		return nil, nil
 	}
 	return f.accountData[mxid][dataType], nil
+}
+func (f *fakeSynapse) ListUsersWithMedia(context.Context) (map[string]int, error) {
+	if f.mediaUsers == nil {
+		return map[string]int{}, nil
+	}
+	return f.mediaUsers, nil
 }
 func (f *fakeSynapse) DeleteAllMedia(_ context.Context, mxid string) error {
 	if f.failDeleteMedia != nil {
@@ -131,18 +158,15 @@ func TestSweepLifecycleAndOperatorLockProtection(t *testing.T) {
 	if err := sw.Sweep(context.Background()); err != nil {
 		t.Fatalf("Sweep: %v", err)
 	}
-	// Only @unpaid should be billing_locked + MAS locked (owner is paid, member is mutual-consent, fresh < 48h).
 	if len(mas.locked) != 1 || mas.locked[0] != "01J00000000000000000000003" || syn.users["@unpaid:stage.telecrypt.io"].UserType != team.BillingLockedUserType {
 		t.Fatalf("unexpected locks: locked=%v unpaidType=%q", mas.locked, syn.users["@unpaid:stage.telecrypt.io"].UserType)
 	}
-	// Only @expired should be deactivated + media deleted (NOT @oplocked whose user_type != billing_locked!).
 	if len(mas.deactivated) != 1 || mas.deactivated[0] != "01J00000000000000000000005" {
 		t.Fatalf("unexpected deactivations: %v", mas.deactivated)
 	}
 	if len(syn.deleted) != 1 || syn.deleted[0] != "@expired:stage.telecrypt.io" {
 		t.Fatalf("unexpected media deletions: %v", syn.deleted)
 	}
-	// @fresh signed up 2h ago -> daily digest sent.
 	if mailer.sent != 1 {
 		t.Fatalf("expected 1 digest email, got %d", mailer.sent)
 	}
@@ -178,7 +202,6 @@ func TestSweepRecoversBillingLockedTeamMembersAndInterruptedLocks(t *testing.T) 
 	if err := sw.Sweep(context.Background()); err != nil {
 		t.Fatalf("Sweep: %v", err)
 	}
-	// @recovered (even past 90d!) must be unlocked and restored to free, NOT deactivated/deleted.
 	if len(mas.deactivated) != 0 || len(syn.deleted) != 0 {
 		t.Fatalf("active paid team member was wrongly deactivated/deleted: deactivated=%v deleted=%v", mas.deactivated, syn.deleted)
 	}
@@ -188,11 +211,9 @@ func TestSweepRecoversBillingLockedTeamMembersAndInterruptedLocks(t *testing.T) 
 	if syn.users["@recovered:stage.telecrypt.io"].UserType != team.UserTypeFree {
 		t.Fatalf("@recovered user_type = %q, want free", syn.users["@recovered:stage.telecrypt.io"].UserType)
 	}
-	// @interrupted_joined joined a paid team before MAS lock completed -> restored to free, never locked.
 	if syn.users["@interrupted_joined:stage.telecrypt.io"].UserType != team.UserTypeFree {
 		t.Fatalf("@interrupted_joined user_type = %q, want free", syn.users["@interrupted_joined:stage.telecrypt.io"].UserType)
 	}
-	// Only @interrupted_unpaid should complete its interrupted MAS lock.
 	if len(mas.locked) != 1 || mas.locked[0] != "01J00000000000000000000024" {
 		t.Fatalf("expected only @interrupted_unpaid locked, got %v", mas.locked)
 	}
@@ -227,9 +248,6 @@ func TestSweepFailureOrderingPreservesRetryability(t *testing.T) {
 	sw := NewLifecycleSweeper(mas, syn, nil, Config{ServerName: "stage.telecrypt.io"})
 	sw.now = func() time.Time { return now }
 
-	// First sweep hits transient errors on both paths:
-	// - @recovered must remain billing_locked (not cleared to free before MAS unlock succeeds)
-	// - @expired must NOT be deactivated in MAS before media deletion succeeds
 	if err := sw.Sweep(context.Background()); err == nil {
 		t.Fatal("expected errors on first sweep")
 	}
@@ -240,7 +258,6 @@ func TestSweepFailureOrderingPreservesRetryability(t *testing.T) {
 		t.Fatalf("@expired deactivated before media deletion succeeded: %v", mas.deactivated)
 	}
 
-	// Second sweep succeeds in exact safe order: MAS unlock -> clear billing_locked; DeleteAllMedia -> MAS deactivate.
 	mas.failUnlock = nil
 	syn.failDeleteMedia = nil
 	if err := sw.Sweep(context.Background()); err != nil {
@@ -254,5 +271,101 @@ func TestSweepFailureOrderingPreservesRetryability(t *testing.T) {
 	}
 	if !slices.Equal(events, want) {
 		t.Fatalf("event order = %v, want %v", events, want)
+	}
+}
+
+func TestSweepPurgesOrphanedMediaOfDeactivatedAccounts(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	deact := now.Add(-1 * time.Hour)
+	mas := &fakeMAS{
+		users: []masadmin.User{
+			{ID: "01J00000000000000000000051", Username: "burner", CreatedAt: now.Add(-10 * time.Hour), DeactivatedAt: &deact},
+			{ID: "01J00000000000000000000052", Username: "clean", CreatedAt: now.Add(-10 * time.Hour), DeactivatedAt: &deact},
+			{ID: "01J00000000000000000000053", Username: "cashier", CreatedAt: now.Add(-10 * time.Hour), DeactivatedAt: &deact},
+		},
+	}
+	syn := &fakeSynapse{
+		users: map[string]synapseadmin.User{
+			"@burner:stage.telecrypt.io":     {MXID: "@burner:stage.telecrypt.io", Deactivated: true},
+			"@clean:stage.telecrypt.io":      {MXID: "@clean:stage.telecrypt.io", Deactivated: true},
+			"@cashier:stage.telecrypt.io":    {MXID: "@cashier:stage.telecrypt.io", Deactivated: true},
+			"@synonly:stage.telecrypt.io":    {MXID: "@synonly:stage.telecrypt.io", Deactivated: true},
+			"@adminuser:stage.telecrypt.io":  {MXID: "@adminuser:stage.telecrypt.io", Admin: true, Deactivated: true},
+		},
+		mediaUsers: map[string]int{
+			"@burner:stage.telecrypt.io":    4,
+			"@cashier:stage.telecrypt.io":   2,
+			"@synonly:stage.telecrypt.io":   1,
+			"@adminuser:stage.telecrypt.io": 1,
+		},
+	}
+	sw := NewLifecycleSweeper(mas, syn, nil, Config{
+		ServerName:     "stage.telecrypt.io",
+		ProtectedMXIDs: []string{"@cashier:stage.telecrypt.io"},
+	})
+	sw.now = func() time.Time { return now }
+
+	if err := sw.Sweep(context.Background()); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	slices.Sort(syn.deleted)
+	want := []string{"@burner:stage.telecrypt.io", "@synonly:stage.telecrypt.io"}
+	if !slices.Equal(syn.deleted, want) {
+		t.Fatalf("deleted media users = %v, want %v", syn.deleted, want)
+	}
+}
+
+func TestSweepRereadsInsideLockSoConcurrentCashierRecoveryPreventsDeletionAndLocking(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	oldLock := now.Add(-91 * 24 * time.Hour)
+	lockPath := filepath.Join(t.TempDir(), "controlplane.lock")
+	if err := os.WriteFile(lockPath, nil, 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	syn := &fakeSynapse{
+		users: map[string]synapseadmin.User{
+			"@recovering90d:stage.telecrypt.io": {MXID: "@recovering90d:stage.telecrypt.io", UserType: team.BillingLockedUserType},
+			"@paying48h:stage.telecrypt.io":     {MXID: "@paying48h:stage.telecrypt.io", UserType: team.UserTypeFree},
+		},
+	}
+	mas := &fakeMAS{
+		// Initial ListUsers snapshot looks eligible for 90d deletion and 48h lock.
+		users: []masadmin.User{
+			{ID: "01J00000000000000000000061", Username: "recovering90d", CreatedAt: now.Add(-120 * 24 * time.Hour), LockedAt: &oldLock},
+			{ID: "01J00000000000000000000062", Username: "paying48h", CreatedAt: now.Add(-50 * time.Hour)},
+		},
+		liveByName: map[string]masadmin.User{
+			"recovering90d": {ID: "01J00000000000000000000061", Username: "recovering90d", CreatedAt: now.Add(-120 * 24 * time.Hour), LockedAt: nil},
+			"paying48h":     {ID: "01J00000000000000000000062", Username: "paying48h", CreatedAt: now.Add(-50 * time.Hour), LockedAt: nil},
+		},
+		// Simulate Cashier completing recovery right before Janitor acquires the per-user lock.
+		onGetUser: func(username string) {
+			if username == "recovering90d" {
+				syn.users["@recovering90d:stage.telecrypt.io"] = synapseadmin.User{
+					MXID: "@recovering90d:stage.telecrypt.io", UserType: team.UserTypeTeam,
+				}
+			}
+			if username == "paying48h" {
+				syn.users["@paying48h:stage.telecrypt.io"] = synapseadmin.User{
+					MXID: "@paying48h:stage.telecrypt.io", UserType: team.UserTypeTeam,
+				}
+			}
+		},
+	}
+	sw := NewLifecycleSweeper(mas, syn, nil, Config{
+		ServerName:        "stage.telecrypt.io",
+		LifecycleLockFile: lockPath,
+	})
+	sw.now = func() time.Time { return now }
+
+	if err := sw.Sweep(context.Background()); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if len(mas.deactivated) != 0 || len(syn.deleted) != 0 || len(mas.locked) != 0 {
+		t.Fatalf("concurrently recovered users were mutated: deactivated=%v deleted=%v locked=%v", mas.deactivated, syn.deleted, mas.locked)
+	}
+	if syn.users["@recovering90d:stage.telecrypt.io"].UserType != team.UserTypeTeam || syn.users["@paying48h:stage.telecrypt.io"].UserType != team.UserTypeTeam {
+		t.Fatalf("recovered paid user_types overwritten: %+v", syn.users)
 	}
 }
