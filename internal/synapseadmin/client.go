@@ -67,15 +67,6 @@ func NewClient(baseURL, adminToken string) *Client {
 	}
 }
 
-// ValidateAdminAccess probes Synapse with one fixed read-only user lookup (200 or 404 both prove auth).
-func (c *Client) ValidateAdminAccess(ctx context.Context, serverName string) error {
-	_, err := c.ReadUser(ctx, "@cashier-preflight:"+serverName)
-	if errors.Is(err, ErrUserNotFound) {
-		return nil
-	}
-	return err
-}
-
 func (c *Client) ReadUser(ctx context.Context, mxid string) (User, error) {
 	var raw struct {
 		Name        string       `json:"name"`

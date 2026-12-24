@@ -302,21 +302,75 @@ func (s *Server) applyPaidTier(ctx context.Context, mxid, tier string) error {
 	}
 	// Instant recovery ONLY for TeleCrypt billing locks; never unlock deliberate operator MAS locks.
 	if wasBillingLocked {
-		localpart, ok := team.ParseLocalMXID(mxid, s.cfg.ServerName)
-		if !ok {
-			return nil
+		if err := s.unlockMASUser(ctx, mxid); err != nil {
+			return err
 		}
-		masUser, err := s.mas.GetUserByUsername(ctx, localpart)
-		if errors.Is(err, masadmin.ErrUserNotFound) {
-			return nil
+	}
+	return s.unlockBillingLockedTeamMembers(ctx, mxid, tier)
+}
+
+func (s *Server) unlockMASUser(ctx context.Context, mxid string) error {
+	localpart, ok := team.ParseLocalMXID(mxid, s.cfg.ServerName)
+	if !ok {
+		return nil
+	}
+	masUser, err := s.mas.GetUserByUsername(ctx, localpart)
+	if errors.Is(err, masadmin.ErrUserNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if masUser.LockedAt != nil && masUser.DeactivatedAt == nil {
+		return s.mas.UnlockUser(ctx, masUser.ID)
+	}
+	return nil
+}
+
+func (s *Server) unlockBillingLockedTeamMembers(ctx context.Context, ownerMXID, tierName string) error {
+	tierDef, ok := team.PaidTier(tierName)
+	if !ok {
+		return nil
+	}
+	ownerData, err := s.synapse.ReadGlobalAccountData(ctx, ownerMXID, team.AccountDataType)
+	if errors.Is(err, synapseadmin.ErrUserNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, memberMXID := range team.HonoredOwnerSlots(ownerData, ownerMXID, s.cfg.ServerName, tierDef) {
+		if s.isProtected(memberMXID) {
+			continue
+		}
+		memberUser, err := s.synapse.ReadUser(ctx, memberMXID)
+		if errors.Is(err, synapseadmin.ErrUserNotFound) {
+			continue
 		}
 		if err != nil {
 			return err
 		}
-		if masUser.LockedAt != nil && masUser.DeactivatedAt == nil {
-			if err := s.mas.UnlockUser(ctx, masUser.ID); err != nil {
-				return err
+		if memberUser.Admin || memberUser.Deactivated || memberUser.Erased || memberUser.UserType != team.BillingLockedUserType {
+			continue
+		}
+		memberData, err := s.synapse.ReadGlobalAccountData(ctx, memberMXID, team.AccountDataType)
+		if errors.Is(err, synapseadmin.ErrUserNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !team.MutualMember(memberData, ownerData, memberMXID, ownerMXID, s.cfg.ServerName, tierDef) {
+			continue
+		}
+		if err := s.synapse.SetUserType(ctx, memberMXID, team.UserTypeFree); err != nil {
+			if errors.Is(err, synapseadmin.ErrUserInactive) {
+				continue
 			}
+			return err
+		}
+		if err := s.unlockMASUser(ctx, memberMXID); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -239,10 +239,8 @@ func loadProtectedMXIDs(serverName string) []string {
 	for _, localpart := range defaultProtectedLocalparts {
 		add(localpart)
 	}
-	for _, envName := range []string{"PROTECTED_LOCALPARTS", "CASHIER_PROTECTED_MXIDS"} {
-		for _, item := range strings.Split(os.Getenv(envName), ",") {
-			add(item)
-		}
+	for _, item := range strings.Split(os.Getenv("PROTECTED_LOCALPARTS"), ",") {
+		add(item)
 	}
 	return out
 }

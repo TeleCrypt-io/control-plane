@@ -334,3 +334,60 @@ func TestInstantMASUnlockOnlyForBillingLockedAndDelayedCancelSafety(t *testing.T
 		t.Fatalf("operator MAS lock was unexpectedly unlocked: unlocked=%v", mas.unlocked)
 	}
 }
+
+func TestPaymentRecoveryUnlocksBillingLockedMutualTeamMembersOnly(t *testing.T) {
+	lockedAt := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	owner := "@owner:stage.telecrypt.io"
+	mutual := "@mutual:stage.telecrypt.io"
+	opLocked := "@oplocked:stage.telecrypt.io"
+	unilateral := "@unilateral:stage.telecrypt.io"
+	syn := &fakeSynapse{
+		users: map[string]synapseadmin.User{
+			owner:      {MXID: owner, UserType: team.BillingLockedUserType, ExternalIDs: []synapseadmin.ExternalID{{AuthProvider: team.DodoExternalProvider, ExternalID: "sub_team"}}},
+			mutual:     {MXID: mutual, UserType: team.BillingLockedUserType},
+			opLocked:   {MXID: opLocked, UserType: team.UserTypeFree},
+			unilateral: {MXID: unilateral, UserType: team.BillingLockedUserType},
+		},
+		accountData: map[string]map[string]map[string]any{
+			owner:    {team.AccountDataType: {"members": []any{mutual, opLocked, unilateral}}},
+			mutual:   {team.AccountDataType: {"owner": owner}},
+			opLocked: {team.AccountDataType: {"owner": owner}},
+		},
+	}
+	dodo := &fakeDodo{
+		subs: map[string]DodoSubscription{
+			"sub_team": {SubscriptionID: "sub_team", ProductID: "pdt_business", Status: "active"},
+		},
+	}
+	mas := &fakeMAS{
+		users: map[string]masadmin.User{
+			"owner":      {ID: "01J00000000000000000000011", Username: "owner", CreatedAt: lockedAt.Add(-72 * time.Hour), LockedAt: &lockedAt},
+			"mutual":     {ID: "01J00000000000000000000012", Username: "mutual", CreatedAt: lockedAt.Add(-72 * time.Hour), LockedAt: &lockedAt},
+			"oplocked":   {ID: "01J00000000000000000000013", Username: "oplocked", CreatedAt: lockedAt.Add(-72 * time.Hour), LockedAt: &lockedAt},
+			"unilateral": {ID: "01J00000000000000000000014", Username: "unilateral", CreatedAt: lockedAt.Add(-72 * time.Hour), LockedAt: &lockedAt},
+		},
+	}
+	cfg := testConfig()
+	srv, _ := NewServer(cfg, dodo, syn, mas)
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_team_recover", map[string]any{
+		"type": "subscription.active",
+		"data": map[string]any{"subscription_id": "sub_team"},
+	}))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if syn.users[owner].UserType != team.UserTypeBusiness {
+		t.Fatalf("owner user_type = %q, want business", syn.users[owner].UserType)
+	}
+	if syn.users[mutual].UserType != team.UserTypeFree {
+		t.Fatalf("mutual member user_type = %q, want free", syn.users[mutual].UserType)
+	}
+	if syn.users[unilateral].UserType != team.BillingLockedUserType {
+		t.Fatalf("unilateral member should stay billing_locked, got %q", syn.users[unilateral].UserType)
+	}
+	if len(mas.unlocked) != 2 || mas.unlocked[0] != "01J00000000000000000000011" || mas.unlocked[1] != "01J00000000000000000000012" {
+		t.Fatalf("expected only owner and mutual billing_locked member unlocked, got %v", mas.unlocked)
+	}
+}

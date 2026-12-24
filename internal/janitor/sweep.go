@@ -32,6 +32,7 @@ type Config struct {
 type MASClient interface {
 	ListUsers(context.Context) ([]masadmin.User, error)
 	LockUser(context.Context, string) error
+	UnlockUser(context.Context, string) error
 	DeactivateUser(context.Context, string) error
 }
 
@@ -105,35 +106,60 @@ func (s *Sweeper) sweepLifecycle(ctx context.Context, users []masadmin.User) err
 			continue
 		}
 
-		// Case 1: 90 days continuously billing_locked -> permanent removal + media deletion.
-		if user.LockedAt != nil && synUser.UserType == team.BillingLockedUserType && !now.Before(user.LockedAt.Add(removalLockDelay)) {
-			if err := s.mas.DeactivateUser(ctx, user.ID); err != nil && !errors.Is(err, masadmin.ErrUserNotFound) {
-				failures = errors.Join(failures, fmt.Errorf("janitor: deactivate %s: %w", mxid, err))
+		// Case 1: Accounts currently marked billing_locked.
+		// Re-check paid team membership first so recovered or newly added team members are
+		// unlocked instead of remaining locked or being permanently removed at 90 days.
+		if synUser.UserType == team.BillingLockedUserType {
+			inPaidTeam, err := s.isMutualPaidTeamMember(ctx, mxid)
+			if err != nil {
+				failures = errors.Join(failures, fmt.Errorf("janitor: check team %s: %w", mxid, err))
 				continue
 			}
-			if err := s.synapse.DeleteAllMedia(ctx, mxid); err != nil {
-				failures = errors.Join(failures, fmt.Errorf("janitor: delete media %s: %w", mxid, err))
+			if inPaidTeam {
+				if err := s.synapse.SetUserType(ctx, mxid, team.UserTypeFree); err != nil {
+					failures = errors.Join(failures, fmt.Errorf("janitor: clear billing_locked %s: %w", mxid, err))
+					continue
+				}
+				if user.LockedAt != nil {
+					if err := s.mas.UnlockUser(ctx, user.ID); err != nil && !errors.Is(err, masadmin.ErrUserNotFound) {
+						failures = errors.Join(failures, fmt.Errorf("janitor: unlock %s: %w", mxid, err))
+					}
+				}
+				continue
+			}
+			if user.LockedAt != nil && !now.Before(user.LockedAt.Add(removalLockDelay)) {
+				if err := s.mas.DeactivateUser(ctx, user.ID); err != nil && !errors.Is(err, masadmin.ErrUserNotFound) {
+					failures = errors.Join(failures, fmt.Errorf("janitor: deactivate %s: %w", mxid, err))
+					continue
+				}
+				if err := s.synapse.DeleteAllMedia(ctx, mxid); err != nil {
+					failures = errors.Join(failures, fmt.Errorf("janitor: delete media %s: %w", mxid, err))
+				}
+				continue
+			}
+			// Retry an interrupted MAS lock when billing_locked was set in Synapse but LockedAt is nil.
+			if user.LockedAt == nil && !now.Before(user.CreatedAt.Add(unpaidLockDelay)) {
+				if err := s.mas.LockUser(ctx, user.ID); err != nil {
+					failures = errors.Join(failures, fmt.Errorf("janitor: lock %s: %w", mxid, err))
+				}
 			}
 			continue
 		}
 
 		// Case 2: 48h unpaid account (not paid owner, not mutual-consent team member) -> billing_locked + MAS lock.
-		// Include billing_locked when LockedAt is still nil so an interrupted lock retries cleanly.
-		if user.LockedAt == nil && !now.Before(user.CreatedAt.Add(unpaidLockDelay)) && isLockableUserType(synUser.UserType) {
-			if synUser.UserType != team.BillingLockedUserType {
-				inPaidTeam, err := s.isMutualPaidTeamMember(ctx, mxid)
-				if err != nil {
-					failures = errors.Join(failures, fmt.Errorf("janitor: check team %s: %w", mxid, err))
-					continue
-				}
-				if inPaidTeam {
-					continue
-				}
-				// Mark billing_locked in Synapse first so MAS lock is unambiguously billing-owned.
-				if err := s.synapse.SetUserType(ctx, mxid, team.BillingLockedUserType); err != nil {
-					failures = errors.Join(failures, fmt.Errorf("janitor: mark billing_locked %s: %w", mxid, err))
-					continue
-				}
+		if user.LockedAt == nil && !now.Before(user.CreatedAt.Add(unpaidLockDelay)) && isUnpaidFreeUserType(synUser.UserType) {
+			inPaidTeam, err := s.isMutualPaidTeamMember(ctx, mxid)
+			if err != nil {
+				failures = errors.Join(failures, fmt.Errorf("janitor: check team %s: %w", mxid, err))
+				continue
+			}
+			if inPaidTeam {
+				continue
+			}
+			// Mark billing_locked in Synapse first so MAS lock is unambiguously billing-owned.
+			if err := s.synapse.SetUserType(ctx, mxid, team.BillingLockedUserType); err != nil {
+				failures = errors.Join(failures, fmt.Errorf("janitor: mark billing_locked %s: %w", mxid, err))
+				continue
 			}
 			if err := s.mas.LockUser(ctx, user.ID); err != nil {
 				failures = errors.Join(failures, fmt.Errorf("janitor: lock %s: %w", mxid, err))
@@ -176,8 +202,8 @@ func (s *Sweeper) isMutualPaidTeamMember(ctx context.Context, memberMXID string)
 	return team.MutualMember(memberData, ownerData, memberMXID, ownerMXID, s.cfg.ServerName, tier), nil
 }
 
-func isLockableUserType(userType string) bool {
-	return userType == "" || userType == team.UserTypeFree || userType == team.BillingLockedUserType
+func isUnpaidFreeUserType(userType string) bool {
+	return userType == "" || userType == team.UserTypeFree
 }
 
 func (s *Sweeper) mxid(username string) string {

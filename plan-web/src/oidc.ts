@@ -12,6 +12,7 @@ export interface Session {
   refreshToken?: string;
   clientId: string;
   issuer: string;
+  tokenEndpoint?: string;
   revocationEndpoint?: string;
 }
 
@@ -160,10 +161,66 @@ export async function completeLoginIfCallback(backendOrigin: string): Promise<Se
     refreshToken: tokens.refresh_token,
     clientId: pending.clientId,
     issuer: meta.issuer,
+    tokenEndpoint: meta.token_endpoint,
     revocationEndpoint: meta.revocation_endpoint,
   };
   sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
   return session;
+}
+
+export function clearSession(): void {
+  sessionStorage.removeItem(SESSION_KEY);
+  sessionStorage.removeItem(PENDING_KEY);
+}
+
+export async function refreshSession(backendOrigin: string, session: Session): Promise<Session | null> {
+  if (!session.refreshToken) {
+    clearSession();
+    return null;
+  }
+  let tokenEndpoint = session.tokenEndpoint;
+  let revocationEndpoint = session.revocationEndpoint;
+  if (!tokenEndpoint) {
+    try {
+      const meta = await discoverOidc(backendOrigin);
+      if (meta.issuer !== session.issuer) {
+        clearSession();
+        return null;
+      }
+      tokenEndpoint = meta.token_endpoint;
+      revocationEndpoint = revocationEndpoint ?? meta.revocation_endpoint;
+    } catch {
+      clearSession();
+      return null;
+    }
+  }
+  const res = await fetch(tokenEndpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: session.refreshToken,
+      client_id: session.clientId,
+    }),
+  });
+  if (!res.ok) {
+    clearSession();
+    return null;
+  }
+  const tokens = (await res.json()) as { access_token?: string; refresh_token?: string };
+  if (!tokens.access_token) {
+    clearSession();
+    return null;
+  }
+  const updated: Session = {
+    ...session,
+    accessToken: tokens.access_token,
+    refreshToken: tokens.refresh_token ?? session.refreshToken,
+    tokenEndpoint,
+    revocationEndpoint,
+  };
+  sessionStorage.setItem(SESSION_KEY, JSON.stringify(updated));
+  return updated;
 }
 
 export function loadSession(): Session | null {
@@ -178,16 +235,19 @@ export function loadSession(): Session | null {
 }
 
 export async function logout(session: Session): Promise<void> {
-  sessionStorage.removeItem(SESSION_KEY);
-  sessionStorage.removeItem(PENDING_KEY);
+  clearSession();
   if (!session.revocationEndpoint) return;
-  const token = session.refreshToken ?? session.accessToken;
-  await fetch(session.revocationEndpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      token,
-      client_id: session.clientId,
-    }),
-  }).catch(() => undefined);
+  const tokens = [session.refreshToken, session.accessToken].filter((t): t is string => Boolean(t));
+  await Promise.all(
+    tokens.map((token) =>
+      fetch(session.revocationEndpoint!, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          token,
+          client_id: session.clientId,
+        }),
+      }).catch(() => undefined),
+    ),
+  );
 }

@@ -1,7 +1,7 @@
 import "./plan.css";
 import { loadConfig } from "./config";
 import { enforceFrameGuard } from "./frameGuard";
-import { readTeamAccountData, writeCheckoutReference, writeTeamAccountData } from "./matrix";
+import { readTeamAccountData, SessionExpiredError, writeCheckoutReference, writeTeamAccountData } from "./matrix";
 import { completeLoginIfCallback, currentRedirectUri, loadSession, logout, startLogin, type Session } from "./oidc";
 import {
   buildStaticCheckoutUrl,
@@ -28,7 +28,7 @@ if (!enforceFrameGuard()) {
 
     const brand = document.createElement("a");
     brand.className = "brand";
-    brand.href = `https://www.${cfg.serverName}`;
+    brand.href = "https://www.telecrypt.io";
     brand.innerHTML = `<img class="tc-brand-mark" src="https://www.telecrypt.io/logo-mark.png" alt="" /><span>TeleCrypt<span class="brand-tld">.io</span></span><span class="brand-section">Plan</span>`;
     header.append(brand);
 
@@ -178,11 +178,18 @@ if (!enforceFrameGuard()) {
         render();
         try {
           const ref = generateCheckoutRef();
-          await writeCheckoutReference(cfg.backendOrigin, session, {
-            ref,
-            product_id: tier.productId,
-            created_at: new Date().toISOString(),
-          });
+          await writeCheckoutReference(
+            cfg.backendOrigin,
+            session,
+            {
+              ref,
+              product_id: tier.productId,
+              created_at: new Date().toISOString(),
+            },
+            (next) => {
+              session = next;
+            },
+          );
           const url = buildStaticCheckoutUrl(
             cfg.dodoCheckoutBase,
             tier.productId,
@@ -192,6 +199,10 @@ if (!enforceFrameGuard()) {
           );
           window.location.assign(url);
         } catch (err) {
+          if (err instanceof SessionExpiredError) {
+            session = null;
+            teamData = {};
+          }
           statusError = err instanceof Error ? err.message : "Could not start checkout.";
           busy = false;
           render();
@@ -265,9 +276,7 @@ if (!enforceFrameGuard()) {
     teamCard.append(addForm);
 
     const sep = document.createElement("hr");
-    sep.style.margin = "20px 0";
-    sep.style.border = "none";
-    sep.style.borderTop = "1px solid var(--border)";
+    sep.className = "team-sep";
     teamCard.append(sep);
 
     const joinForm = document.createElement("form");
@@ -307,10 +316,16 @@ if (!enforceFrameGuard()) {
     busy = true;
     render();
     try {
-      await writeTeamAccountData(cfg.backendOrigin, session, next);
+      await writeTeamAccountData(cfg.backendOrigin, session, next, (updated) => {
+        session = updated;
+      });
       teamData = next;
       statusNotice = message;
     } catch (err) {
+      if (err instanceof SessionExpiredError) {
+        session = null;
+        teamData = {};
+      }
       statusError = err instanceof Error ? err.message : "Could not save team data.";
     } finally {
       busy = false;
@@ -324,11 +339,14 @@ if (!enforceFrameGuard()) {
     try {
       session = (await completeLoginIfCallback(cfg.backendOrigin)) ?? loadSession();
       if (session) {
-        teamData = await readTeamAccountData(cfg.backendOrigin, session);
+        teamData = await readTeamAccountData(cfg.backendOrigin, session, (updated) => {
+          session = updated;
+        });
       }
     } catch (err) {
       statusError = err instanceof Error ? err.message : "Sign-in failed.";
       session = null;
+      teamData = {};
     } finally {
       busy = false;
       render();

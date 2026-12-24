@@ -28,7 +28,6 @@ func setCashierEnv(t *testing.T) {
 	t.Setenv("LISTEN_ADDR", "")
 	t.Setenv("DODO_API_BASE_URL", "")
 	t.Setenv("PROTECTED_LOCALPARTS", "")
-	t.Setenv("CASHIER_PROTECTED_MXIDS", "")
 }
 
 func TestLoadCashierValidAndProfileDefaults(t *testing.T) {

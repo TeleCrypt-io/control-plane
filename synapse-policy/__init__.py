@@ -137,6 +137,8 @@ class TcController:
             return None
         if info is None:
             return None
+        if getattr(info, "is_deactivated", False) or getattr(info, "locked", False) or getattr(info, "suspended", False):
+            return None
         return getattr(info, "user_type", None)
 
     async def _get_team_data(self, user_id: str) -> Mapping[str, Any] | None:
@@ -190,11 +192,14 @@ class TcController:
         if user_id != owner_id and user_id not in slots:
             return None
 
-        # Only members who mutually name owner_id belong to the team and share its quota.
+        # Only active non-owner members who mutually name owner_id share this team's quota.
         members = [owner_id]
         for candidate in slots:
             if candidate == user_id:
                 members.append(candidate)
+                continue
+            candidate_type = await self._get_user_type(candidate)
+            if candidate_type is None or candidate_type in PAID_TIERS:
                 continue
             candidate_data = await self._get_team_data(candidate)
             if candidate_data and candidate_data.get("owner") == owner_id:

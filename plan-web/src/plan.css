@@ -239,8 +239,9 @@ h2 { margin: 0; font-size: 1.05rem; letter-spacing: -.01em; }
 .member-list li > span { overflow-wrap: anywhere; }
 .member-list .empty-state { justify-content: start; color: var(--text-muted); font-size: .92em; }
 .add-member { padding-top: 1px; }
-.add-member > div { display: flex; gap: 8px; margin-top: 4px; }
+.add-member label > div { display: flex; gap: 8px; margin-top: 4px; }
 .add-member input { min-width: 0; flex: 1; }
+.team-sep { margin: 20px 0; border: none; border-top: 1px solid var(--border); }
 .empty-plan { max-width: 540px; margin: 0 auto; text-align: center; }
 .empty-plan h2 { margin-bottom: 8px; }
 .empty-plan p:not(.eyebrow) { margin: 0 0 18px; color: var(--text-secondary); }
@@ -262,6 +263,6 @@ h2 { margin: 0; font-size: 1.05rem; letter-spacing: -.01em; }
 
 @media (max-width: 420px) {
   .user { max-width: 32vw; }
-  .add-member > div { align-items: stretch; flex-direction: column; }
+  .add-member label > div { align-items: stretch; flex-direction: column; }
   .add-member .btn { width: 100%; }
 }

@@ -260,6 +260,38 @@ async def test_02_live_team_storage_quota_and_delete_recovery(f):
         assert not await callback(OWNER, 31)
         await f.module._delete_media(m_owner)
 
+        # Dual-paid member (OTHER has its own business plan) still listed in OWNER's team must NOT consume OWNER's quota.
+        await f.api.account_data_manager.put_global(
+            OWNER, TEAM_ACCOUNT_DATA_TYPE, {"members": [OTHER, MEMBER1]}
+        )
+        await f.api.account_data_manager.put_global(OTHER, TEAM_ACCOUNT_DATA_TYPE, {"owner": OWNER})
+        m_other = await f.upload(OTHER, b"z" * 45)
+        try:
+            assert await callback(OWNER, 50)
+            assert await callback(MEMBER1, 50)
+        finally:
+            await f.module._delete_media(m_other)
+            await f.api.account_data_manager.put_global(
+                OWNER, TEAM_ACCOUNT_DATA_TYPE, {"members": [MEMBER1, MEMBER2, MEMBER3]}
+            )
+
+    # Deactivated paid owner cannot upload or entitle mutual team members.
+    orig_get_userinfo = f.api.get_userinfo_by_id
+
+    async def deactivated_owner(uid):
+        info = await orig_get_userinfo(uid)
+        if uid == OWNER and info is not None:
+            return type(
+                "FakeInfo",
+                (),
+                {"user_type": info.user_type, "is_deactivated": True, "locked": False, "suspended": False},
+            )()
+        return info
+
+    with patch.object(f.api, "get_userinfo_by_id", side_effect=deactivated_owner):
+        assert not await callback(OWNER, 1)
+        assert not await callback(MEMBER1, 1)
+
 
 async def test_03_real_room_creation_vault_conversion_and_e2ee(f):
     for user in (FREE, LOCKED, MEMBER3):
