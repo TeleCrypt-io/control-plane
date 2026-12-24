@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "./config";
 import { readTeamAccountData, SessionExpiredError } from "./matrix";
-import { logout, type Session } from "./oidc";
+import { completeLoginIfCallback, logout, type Session } from "./oidc";
 import {
   buildStaticCheckoutUrl,
   generateCheckoutRef,
@@ -128,5 +128,62 @@ describe("plan helpers", () => {
     expect(calls).toHaveLength(2);
     expect(calls.some((c) => c.includes("token=ref-1"))).toBe(true);
     expect(calls.some((c) => c.includes("token=acc-1"))).toBe(true);
+  });
+
+  it("enforces allowed deployment profiles and rejects stage+live", () => {
+    expect(loadConfig({ VITE_SERVER_NAME: "stage.telecrypt.io", VITE_BILLING_ENVIRONMENT: "test" }).billingEnvironment).toBe("test");
+    expect(loadConfig({ VITE_SERVER_NAME: "telecrypt.io", VITE_BILLING_ENVIRONMENT: "test" }).billingEnvironment).toBe("test");
+    expect(loadConfig({ VITE_SERVER_NAME: "telecrypt.io", VITE_BILLING_ENVIRONMENT: "live" }).billingEnvironment).toBe("live");
+    expect(() => loadConfig({ VITE_SERVER_NAME: "stage.telecrypt.io", VITE_BILLING_ENVIRONMENT: "live" })).toThrow(/profile/i);
+    expect(() => loadConfig({ VITE_SERVER_NAME: "example.invalid", VITE_BILLING_ENVIRONMENT: "test" })).toThrow(/profile/i);
+  });
+
+  it("clears cached OIDC client_id when MAS rejects it with invalid_client", async () => {
+    const sess = installSessionStorage();
+    const local = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => local.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        local.set(k, v);
+      },
+      removeItem: (k: string) => {
+        local.delete(k);
+      },
+    });
+    vi.stubGlobal("document", { title: "Plan" });
+    vi.stubGlobal("window", {
+      location: { origin: "https://plan.telecrypt.io", pathname: "/", search: "?code=abc&state=st-1" },
+      history: { replaceState: vi.fn() },
+    });
+    const cacheKey = "telecrypt-plan:client:https://backend.stage.telecrypt.io/:https://plan.telecrypt.io/";
+    local.set(cacheKey, "stale-client-id");
+    sess.set(
+      "telecrypt-plan:oidc-pending",
+      JSON.stringify({
+        verifier: "ver",
+        state: "st-1",
+        clientId: "stale-client-id",
+        redirectUri: "https://plan.telecrypt.io/",
+        issuer: "https://backend.stage.telecrypt.io/",
+      }),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              issuer: "https://backend.stage.telecrypt.io/",
+              authorization_endpoint: "https://backend.stage.telecrypt.io/auth/authorize",
+              token_endpoint: "https://backend.stage.telecrypt.io/auth/token",
+            }),
+            { status: 200 },
+          ),
+        )
+        .mockResolvedValueOnce(new Response(JSON.stringify({ error: "invalid_client" }), { status: 400 })),
+    );
+    await expect(completeLoginIfCallback("https://backend.stage.telecrypt.io")).rejects.toThrow(/400/);
+    expect(local.has(cacheKey)).toBe(false);
   });
 });

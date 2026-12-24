@@ -129,17 +129,17 @@ class TcController:
             return False
         return bool(self._hs.is_mine(uid))
 
-    async def _get_user_type(self, user_id: str) -> str | None:
+    async def _get_user_state(self, user_id: str) -> tuple[bool, str | None]:
         try:
             info = await self._api.get_userinfo_by_id(user_id)
         except Exception:
             logger.error("tc_controller: native user_type lookup failed")
-            return None
+            return False, None
         if info is None:
-            return None
+            return False, None
         if getattr(info, "is_deactivated", False) or getattr(info, "locked", False) or getattr(info, "suspended", False):
-            return None
-        return getattr(info, "user_type", None)
+            return False, None
+        return True, getattr(info, "user_type", None)
 
     async def _get_team_data(self, user_id: str) -> Mapping[str, Any] | None:
         try:
@@ -171,7 +171,9 @@ class TcController:
         """Resolve (owner_id, tier, mutual_team_members) for user_id, or None if unpaid."""
         if not self._is_local_mxid(user_id):
             return None
-        user_type = await self._get_user_type(user_id)
+        active, user_type = await self._get_user_state(user_id)
+        if not active or user_type == "billing_locked":
+            return None
         owner_id: str
         tier: PlanTier | None = PAID_TIERS.get(user_type or "")
         if tier is not None:
@@ -181,7 +183,9 @@ class TcController:
             claimed_owner = member_data.get("owner") if member_data else None
             if not self._is_local_mxid(claimed_owner) or claimed_owner == user_id:
                 return None
-            owner_type = await self._get_user_type(claimed_owner)
+            owner_active, owner_type = await self._get_user_state(claimed_owner)
+            if not owner_active:
+                return None
             tier = PAID_TIERS.get(owner_type or "")
             if tier is None:
                 return None
@@ -198,8 +202,8 @@ class TcController:
             if candidate == user_id:
                 members.append(candidate)
                 continue
-            candidate_type = await self._get_user_type(candidate)
-            if candidate_type is None or candidate_type in PAID_TIERS:
+            candidate_active, candidate_type = await self._get_user_state(candidate)
+            if not candidate_active or candidate_type == "billing_locked" or candidate_type in PAID_TIERS:
                 continue
             candidate_data = await self._get_team_data(candidate)
             if candidate_data and candidate_data.get("owner") == owner_id:

@@ -67,6 +67,7 @@ UNILATERAL = "@unilateral:test"
 FREE = "@free:test"
 LOCKED = "@locked:test"
 OTHER = "@other:test"
+NULL_MEMBER = "@nullmember:test"
 
 ENCRYPTION = {"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}}
 VAULT = {"type": VAULT_TYPE, "state_key": VAULT_STATE_KEY, "content": {VAULT_ENABLED: True}}
@@ -236,9 +237,39 @@ async def test_01_tiers_and_mutual_consent_team_seat_cap(f):
     await f.api.account_data_manager.put_global(MEMBER3, TEAM_ACCOUNT_DATA_TYPE, {"owner": OWNER})
     assert not await callback(MEMBER3, 10)
 
-    # Fail closed on lookup errors.
+    # Fail closed on lookup errors for both owners and mutual team members.
     with patch.object(f.api, "get_userinfo_by_id", side_effect=RuntimeError("lookup unavailable")):
         assert not await callback(OWNER, 1)
+        assert not await callback(MEMBER1, 1)
+
+    # Inactive/locked/suspended/billing_locked members must fail closed even when mutually listed in a paid team.
+    orig_get_userinfo = f.api.get_userinfo_by_id
+    for flag in ("is_deactivated", "locked", "suspended"):
+        async def inactive_member(uid, _flag=flag):
+            info = await orig_get_userinfo(uid)
+            if uid == MEMBER1 and info is not None:
+                attrs = {
+                    "user_type": info.user_type,
+                    "is_deactivated": False,
+                    "locked": False,
+                    "suspended": False,
+                }
+                attrs[_flag] = True
+                return type("FakeInfo", (), attrs)()
+            return info
+
+        with patch.object(f.api, "get_userinfo_by_id", side_effect=inactive_member):
+            assert not await callback(MEMBER1, 1), f"{flag} member was wrongly allowed to upload"
+
+    # A billing_locked user listed mutually in OWNER's team must also be denied until unlocked.
+    await f.api.account_data_manager.put_global(OWNER, TEAM_ACCOUNT_DATA_TYPE, {"members": [LOCKED, MEMBER1]})
+    await f.api.account_data_manager.put_global(LOCKED, TEAM_ACCOUNT_DATA_TYPE, {"owner": OWNER})
+    try:
+        assert not await callback(LOCKED, 1)
+    finally:
+        await f.api.account_data_manager.put_global(
+            OWNER, TEAM_ACCOUNT_DATA_TYPE, {"members": [MEMBER1, MEMBER2, MEMBER3]}
+        )
 
 
 async def test_02_live_team_storage_quota_and_delete_recovery(f):
@@ -259,6 +290,24 @@ async def test_02_live_team_storage_quota_and_delete_recovery(f):
         assert await callback(OWNER, 30)
         assert not await callback(OWNER, 31)
         await f.module._delete_media(m_owner)
+
+        # Active mutual team member with user_type=None (standard newly registered Synapse user)
+        # MUST have its media bytes counted in the team's shared quota.
+        await f.api.account_data_manager.put_global(
+            OWNER, TEAM_ACCOUNT_DATA_TYPE, {"members": [NULL_MEMBER, MEMBER1]}
+        )
+        await f.api.account_data_manager.put_global(NULL_MEMBER, TEAM_ACCOUNT_DATA_TYPE, {"owner": OWNER})
+        m_null = await f.upload(NULL_MEMBER, b"n" * 35)
+        try:
+            assert await callback(OWNER, 15)
+            assert not await callback(OWNER, 16)
+            assert await callback(MEMBER1, 15)
+            assert not await callback(MEMBER1, 16)
+        finally:
+            await f.module._delete_media(m_null)
+            await f.api.account_data_manager.put_global(
+                OWNER, TEAM_ACCOUNT_DATA_TYPE, {"members": [MEMBER1, MEMBER2, MEMBER3]}
+            )
 
         # Dual-paid member (OTHER has its own business plan) still listed in OWNER's team must NOT consume OWNER's quota.
         await f.api.account_data_manager.put_global(
@@ -439,6 +488,7 @@ async def main(reactor):
             (UNILATERAL, "free"),
             (FREE, "free"),
             (LOCKED, "billing_locked"),
+            (NULL_MEMBER, None),
         ):
             await f.store.register_user(user, user_type=tier)
         for test in tests:

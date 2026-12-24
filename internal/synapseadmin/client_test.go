@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/TeleCrypt-io/controlplane/internal/team"
@@ -105,5 +106,33 @@ func TestSetUserTypeRejectsDeactivatedAndInvalidType(t *testing.T) {
 	}
 	if err := client.SetUserType(context.Background(), "@gone:stage.telecrypt.io", team.UserTypeTeam); !errors.Is(err, ErrUserInactive) {
 		t.Fatalf("expected ErrUserInactive, got %v", err)
+	}
+}
+
+func TestReadGlobalAccountDataAcceptsOverOneMiBResponse(t *testing.T) {
+	padding := strings.Repeat("a", (1<<20)+1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"account_data": map[string]any{
+				"global": map[string]any{
+					team.AccountDataType: map[string]any{"owner": "@owner:stage.telecrypt.io"},
+				},
+				"rooms": map[string]any{
+					"!bigroom:stage.telecrypt.io": map[string]any{
+						"m.fully_read": map[string]any{"padding": padding},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "tok")
+	data, err := client.ReadGlobalAccountData(context.Background(), "@alice:stage.telecrypt.io", team.AccountDataType)
+	if err != nil {
+		t.Fatalf("ReadGlobalAccountData over 1 MiB failed: %v", err)
+	}
+	if data["owner"] != "@owner:stage.telecrypt.io" {
+		t.Fatalf("unexpected account data: %+v", data)
 	}
 }

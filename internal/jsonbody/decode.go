@@ -42,15 +42,26 @@ func newDecodeError(body []byte, cause error) error {
 	}
 }
 
-// Decode bounds the response, decodes exactly one JSON value into dst,
+const defaultMaxBytes int64 = 1 << 20
+
+// Decode bounds the response to 1 MiB, decodes exactly one JSON value into dst,
 // and rejects any trailing JSON or data.
 func Decode(r io.Reader, dst any) error {
-	body, err := io.ReadAll(io.LimitReader(r, (1<<20)+1))
+	return DecodeLimit(r, dst, defaultMaxBytes)
+}
+
+// DecodeLimit bounds the response to maxBytes, decodes exactly one JSON value into dst,
+// and rejects any trailing JSON or data.
+func DecodeLimit(r io.Reader, dst any, maxBytes int64) error {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxBytes
+	}
+	body, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
 		return newDecodeError(body, err)
 	}
 
-	if len(body) > 1<<20 {
+	if int64(len(body)) > maxBytes {
 		return newDecodeError(nil, errors.New("JSON response exceeds size limit"))
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))

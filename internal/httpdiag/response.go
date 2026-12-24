@@ -8,13 +8,6 @@ import (
 	"strings"
 )
 
-// ReadBody reads at most one MiB. A partial body is retained when the reader fails, and the
-// read cause is returned separately.
-func ReadBody(body io.Reader) (string, error) {
-	data, err := io.ReadAll(io.LimitReader(body, 1<<20))
-	return string(data), err
-}
-
 // ReadAndCloseBytes reads at most one MiB and always attempts to close it.
 func ReadAndCloseBytes(body io.ReadCloser) (data []byte, readErr, closeErr error) {
 	data, readErr = io.ReadAll(io.LimitReader(body, 1<<20))

@@ -114,6 +114,11 @@ func (c *Client) SetUserType(ctx context.Context, mxid, userType string) error {
 	}, nil)
 }
 
+const (
+	defaultJSONLimitBytes int64 = 1 << 20
+	accountDataLimitBytes int64 = 16 << 20
+)
+
 // ReadGlobalAccountData reads one global Matrix account_data entry for mxid.
 // Returns (nil, nil) if the user exists but has not written that key.
 func (c *Client) ReadGlobalAccountData(ctx context.Context, mxid, dataType string) (map[string]any, error) {
@@ -122,7 +127,7 @@ func (c *Client) ReadGlobalAccountData(ctx context.Context, mxid, dataType strin
 			Global map[string]map[string]any `json:"global"`
 		} `json:"account_data"`
 	}
-	if err := c.doJSON(ctx, http.MethodGet, "/_synapse/admin/v1/users/"+url.PathEscape(mxid)+"/accountdata", nil, &payload); err != nil {
+	if err := c.doJSONLimit(ctx, http.MethodGet, "/_synapse/admin/v1/users/"+url.PathEscape(mxid)+"/accountdata", nil, &payload, accountDataLimitBytes); err != nil {
 		return nil, err
 	}
 	if payload.AccountData.Global == nil {
@@ -194,7 +199,11 @@ func (c *Client) DeleteAllMedia(ctx context.Context, mxid string) error {
 	}
 }
 
-func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, respOut any) (resultErr error) {
+func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, respOut any) error {
+	return c.doJSONLimit(ctx, method, path, reqBody, respOut, defaultJSONLimitBytes)
+}
+
+func (c *Client) doJSONLimit(ctx context.Context, method, path string, reqBody any, respOut any, maxBytes int64) (resultErr error) {
 	var bodyReader *bytes.Reader
 	if reqBody != nil {
 		encoded, err := json.Marshal(reqBody)
@@ -242,7 +251,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 			resultErr = errors.Join(resultErr, httpdiag.WrapCause("synapseadmin close body", closeErr))
 		}
 	}()
-	return jsonbody.Decode(resp.Body, respOut)
+	return jsonbody.DecodeLimit(resp.Body, respOut, maxBytes)
 }
 
 func truthyFlag(v any) bool {

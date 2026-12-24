@@ -10,6 +10,8 @@ import (
 	"unicode"
 
 	standardwebhooks "github.com/standard-webhooks/standard-webhooks/libraries/go"
+
+	"github.com/TeleCrypt-io/controlplane/internal/masadmin"
 )
 
 const (
@@ -74,6 +76,9 @@ func LoadCashier() (*CashierConfig, error) {
 	if billingEnv != "test" && billingEnv != "live" {
 		return nil, fmt.Errorf("BILLING_ENVIRONMENT must be exactly test or live")
 	}
+	if !validDeploymentProfile(serverName, billingEnv) {
+		return nil, fmt.Errorf("unsupported deployment profile (%s, %s); allowed: telecrypt.io+test, telecrypt.io+live, stage.telecrypt.io+test", serverName, billingEnv)
+	}
 	synapseAdminURL, err := loadHTTPServiceURL("SYNAPSE_ADMIN_URL")
 	if err != nil {
 		return nil, err
@@ -132,7 +137,7 @@ func LoadCashier() (*CashierConfig, error) {
 	if err := requireEnvValues(required, "missing required env vars"); err != nil {
 		return nil, err
 	}
-	if !validMASClientID(c.MASAdminClientID) {
+	if !masadmin.ValidULID(c.MASAdminClientID) {
 		return nil, fmt.Errorf("MAS_ADMIN_CLIENT_ID must be a canonical 26-character MAS ULID")
 	}
 	products := map[string]struct{}{
@@ -185,7 +190,7 @@ func LoadJanitor() (*JanitorConfig, error) {
 	if err := requireEnvValues(required, "missing required env vars"); err != nil {
 		return nil, err
 	}
-	if !validMASClientID(c.MASAdminClientID) {
+	if !masadmin.ValidULID(c.MASAdminClientID) {
 		return nil, fmt.Errorf("MAS_ADMIN_CLIENT_ID must be a canonical 26-character MAS ULID")
 	}
 	optional := []envValue{
@@ -250,17 +255,9 @@ type envValue struct {
 	value string
 }
 
-func validMASClientID(value string) bool {
-	if len(value) != 26 || value[0] > '7' {
-		return false
-	}
-	const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-	for i := range value {
-		if !strings.ContainsRune(alphabet, rune(value[i])) {
-			return false
-		}
-	}
-	return true
+func validDeploymentProfile(serverName, billingEnv string) bool {
+	return (serverName == "telecrypt.io" && (billingEnv == "test" || billingEnv == "live")) ||
+		(serverName == "stage.telecrypt.io" && billingEnv == "test")
 }
 
 func requireEnvValues(values []envValue, missingPrefix string) error {

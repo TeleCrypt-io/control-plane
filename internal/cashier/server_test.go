@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -94,8 +96,9 @@ func (f *fakeSynapse) BindExternalID(_ context.Context, mxid, provider, external
 }
 
 type fakeMAS struct {
-	users    map[string]masadmin.User
-	unlocked []string
+	users      map[string]masadmin.User
+	unlocked   []string
+	failUnlock map[string]error
 }
 
 func (f *fakeMAS) GetUserByUsername(_ context.Context, username string) (masadmin.User, error) {
@@ -107,6 +110,9 @@ func (f *fakeMAS) GetUserByUsername(_ context.Context, username string) (masadmi
 }
 
 func (f *fakeMAS) UnlockUser(_ context.Context, userID string) error {
+	if err := f.failUnlock[userID]; err != nil {
+		return err
+	}
 	f.unlocked = append(f.unlocked, userID)
 	for k, u := range f.users {
 		if u.ID == userID {
@@ -152,19 +158,9 @@ func signedWebhook(t *testing.T, secret, msgID string, payload any) *http.Reques
 	}
 	req := httptest.NewRequest(http.MethodPost, config.DodoWebhookPath, bytes.NewReader(body))
 	req.Header.Set(standardwebhooks.HeaderWebhookID, msgID)
-	req.Header.Set(standardwebhooks.HeaderWebhookTimestamp, time.Now().Format(time.RFC3339))
-	req.Header.Set("webhook-timestamp", sigTimestamp(ts))
+	req.Header.Set(standardwebhooks.HeaderWebhookTimestamp, strconv.FormatInt(ts.Unix(), 10))
 	req.Header.Set(standardwebhooks.HeaderWebhookSignature, sig)
 	return req
-}
-
-func sigTimestamp(ts time.Time) string {
-	return json.Number(ts.UTC().Format("2006")).String()[:0] + intToDecimal(ts.Unix())
-}
-
-func intToDecimal(v int64) string {
-	b, _ := json.Marshal(v)
-	return string(b)
 }
 
 func TestWebhookSignatureRejectionAndHealth(t *testing.T) {
@@ -389,5 +385,93 @@ func TestPaymentRecoveryUnlocksBillingLockedMutualTeamMembersOnly(t *testing.T) 
 	}
 	if len(mas.unlocked) != 2 || mas.unlocked[0] != "01J00000000000000000000011" || mas.unlocked[1] != "01J00000000000000000000012" {
 		t.Fatalf("expected only owner and mutual billing_locked member unlocked, got %v", mas.unlocked)
+	}
+}
+
+func TestTransientMASUnlockFailurePreservesBillingLockedAndLowerTierRenewalDoesNotDowngrade(t *testing.T) {
+	lockedAt := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	owner := "@owner:stage.telecrypt.io"
+	member := "@member:stage.telecrypt.io"
+	syn := &fakeSynapse{
+		users: map[string]synapseadmin.User{
+			owner: {
+				MXID:     owner,
+				UserType: team.BillingLockedUserType,
+				ExternalIDs: []synapseadmin.ExternalID{
+					{AuthProvider: team.DodoExternalProvider, ExternalID: "sub_low"},
+					{AuthProvider: team.DodoExternalProvider, ExternalID: "sub_high"},
+				},
+			},
+			member: {MXID: member, UserType: team.BillingLockedUserType},
+		},
+		accountData: map[string]map[string]map[string]any{
+			owner:  {team.AccountDataType: {"members": []any{member}}},
+			member: {team.AccountDataType: {"owner": owner}},
+		},
+	}
+	dodo := &fakeDodo{
+		subs: map[string]DodoSubscription{
+			"sub_low":  {SubscriptionID: "sub_low", ProductID: "pdt_team", Status: "active"},
+			"sub_high": {SubscriptionID: "sub_high", ProductID: "pdt_max", Status: "active"},
+		},
+	}
+	mas := &fakeMAS{
+		users: map[string]masadmin.User{
+			"owner":  {ID: "01J00000000000000000000031", Username: "owner", CreatedAt: lockedAt.Add(-72 * time.Hour), LockedAt: &lockedAt},
+			"member": {ID: "01J00000000000000000000032", Username: "member", CreatedAt: lockedAt.Add(-72 * time.Hour), LockedAt: &lockedAt},
+		},
+		failUnlock: map[string]error{
+			"01J00000000000000000000031": errors.New("temporary mas outage"),
+		},
+	}
+	cfg := testConfig()
+	srv, _ := NewServer(cfg, dodo, syn, mas)
+
+	// 1. Transient MAS unlock failure on owner leaves owner as billing_locked so retry succeeds.
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_fail_owner", map[string]any{
+		"type": "subscription.renewed",
+		"data": map[string]any{"subscription_id": "sub_low"},
+	}))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on MAS failure, got %d", rec.Code)
+	}
+	if syn.users[owner].UserType != team.BillingLockedUserType {
+		t.Fatalf("owner user_type mutated before MAS unlock succeeded: %q", syn.users[owner].UserType)
+	}
+
+	// 2. Owner MAS recovers, member MAS fails -> owner becomes max (highest active tier despite sub_low webhook), member stays billing_locked.
+	delete(mas.failUnlock, "01J00000000000000000000031")
+	mas.failUnlock["01J00000000000000000000032"] = errors.New("temporary member mas outage")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_fail_member", map[string]any{
+		"type": "subscription.renewed",
+		"data": map[string]any{"subscription_id": "sub_low"},
+	}))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on member MAS failure, got %d", rec.Code)
+	}
+	if syn.users[owner].UserType != team.UserTypeMax {
+		t.Fatalf("lower-tier renewal downgraded owner: got %q, want max", syn.users[owner].UserType)
+	}
+	if syn.users[member].UserType != team.BillingLockedUserType {
+		t.Fatalf("member user_type mutated before MAS unlock succeeded: %q", syn.users[member].UserType)
+	}
+
+	// 3. Final retry completes member unlock and clears billing_locked while keeping owner on max.
+	delete(mas.failUnlock, "01J00000000000000000000032")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_retry_ok", map[string]any{
+		"type": "subscription.renewed",
+		"data": map[string]any{"subscription_id": "sub_low"},
+	}))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("final retry = %d", rec.Code)
+	}
+	if syn.users[owner].UserType != team.UserTypeMax || syn.users[member].UserType != team.UserTypeFree {
+		t.Fatalf("unexpected final user_types: owner=%q member=%q", syn.users[owner].UserType, syn.users[member].UserType)
+	}
+	if len(mas.unlocked) != 2 {
+		t.Fatalf("expected owner and member unlocked, got %v", mas.unlocked)
 	}
 }

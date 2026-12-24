@@ -56,8 +56,16 @@ export async function discoverOidc(backendOrigin: string): Promise<OidcMetadata>
   return meta;
 }
 
+function clientCacheKey(issuer: string, redirectUri: string): string {
+  return `${CLIENT_PREFIX}${issuer}:${redirectUri}`;
+}
+
+function clearCachedClientId(issuer: string, redirectUri: string): void {
+  localStorage.removeItem(clientCacheKey(issuer, redirectUri));
+}
+
 async function getOrRegisterClientId(meta: OidcMetadata, redirectUri: string): Promise<string> {
-  const cacheKey = `${CLIENT_PREFIX}${meta.issuer}:${redirectUri}`;
+  const cacheKey = clientCacheKey(meta.issuer, redirectUri);
   const cached = localStorage.getItem(cacheKey);
   if (cached) return cached;
   if (!meta.registration_endpoint) {
@@ -114,20 +122,30 @@ export async function completeLoginIfCallback(backendOrigin: string): Promise<Se
 
   // Scrub OAuth parameters from the URL immediately.
   window.history.replaceState({}, document.title, currentRedirectUri());
-  if (error) {
-    sessionStorage.removeItem(PENDING_KEY);
-    throw new Error(error === "access_denied" ? "Sign-in was cancelled." : "Sign-in failed.");
-  }
   const rawPending = sessionStorage.getItem(PENDING_KEY);
   sessionStorage.removeItem(PENDING_KEY);
-  if (!rawPending) throw new Error("Missing pending sign-in state.");
-  const pending = JSON.parse(rawPending) as {
+  interface PendingLogin {
     verifier: string;
     state: string;
     clientId: string;
     redirectUri: string;
     issuer: string;
-  };
+  }
+  let pending: PendingLogin | null = null;
+  if (rawPending) {
+    try {
+      pending = JSON.parse(rawPending) as PendingLogin;
+    } catch {
+      pending = null;
+    }
+  }
+  if (error) {
+    if (pending && (error === "invalid_client" || error === "unauthorized_client")) {
+      clearCachedClientId(pending.issuer, pending.redirectUri);
+    }
+    throw new Error(error === "access_denied" ? "Sign-in was cancelled." : "Sign-in failed.");
+  }
+  if (!pending) throw new Error("Missing pending sign-in state.");
   if (!state || state !== pending.state) throw new Error("Sign-in state mismatch.");
 
   const meta = await discoverOidc(backendOrigin);
@@ -144,7 +162,16 @@ export async function completeLoginIfCallback(backendOrigin: string): Promise<Se
       code_verifier: pending.verifier,
     }),
   });
-  if (!tokenRes.ok) throw new Error(`Token exchange failed (${tokenRes.status})`);
+  if (!tokenRes.ok) {
+    const errBody = (await tokenRes.json().catch(() => null)) as { error?: string } | null;
+    if (
+      (tokenRes.status === 400 || tokenRes.status === 401) &&
+      (errBody?.error === "invalid_client" || errBody?.error === "unauthorized_client")
+    ) {
+      clearCachedClientId(pending.issuer, pending.redirectUri);
+    }
+    throw new Error(`Token exchange failed (${tokenRes.status})`);
+  }
   const tokens = (await tokenRes.json()) as { access_token?: string; refresh_token?: string };
   if (!tokens.access_token) throw new Error("Token exchange returned no access_token");
 
@@ -204,6 +231,13 @@ export async function refreshSession(backendOrigin: string, session: Session): P
     }),
   });
   if (!res.ok) {
+    const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+    if (
+      (res.status === 400 || res.status === 401) &&
+      (errBody?.error === "invalid_client" || errBody?.error === "unauthorized_client")
+    ) {
+      clearCachedClientId(session.issuer, currentRedirectUri());
+    }
     clearSession();
     return null;
   }

@@ -2,6 +2,8 @@ package janitor
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -15,6 +17,8 @@ type fakeMAS struct {
 	locked      []string
 	unlocked    []string
 	deactivated []string
+	failUnlock  error
+	events      *[]string
 }
 
 func (f *fakeMAS) ListUsers(context.Context) ([]masadmin.User, error) { return f.users, nil }
@@ -23,18 +27,29 @@ func (f *fakeMAS) LockUser(_ context.Context, id string) error {
 	return nil
 }
 func (f *fakeMAS) UnlockUser(_ context.Context, id string) error {
+	if f.failUnlock != nil {
+		return f.failUnlock
+	}
+	if f.events != nil {
+		*f.events = append(*f.events, "mas:unlock:"+id)
+	}
 	f.unlocked = append(f.unlocked, id)
 	return nil
 }
 func (f *fakeMAS) DeactivateUser(_ context.Context, id string) error {
+	if f.events != nil {
+		*f.events = append(*f.events, "mas:deactivate:"+id)
+	}
 	f.deactivated = append(f.deactivated, id)
 	return nil
 }
 
 type fakeSynapse struct {
-	users       map[string]synapseadmin.User
-	accountData map[string]map[string]map[string]any
-	deleted     []string
+	users           map[string]synapseadmin.User
+	accountData     map[string]map[string]map[string]any
+	deleted         []string
+	failDeleteMedia error
+	events          *[]string
 }
 
 func (f *fakeSynapse) ReadUser(_ context.Context, mxid string) (synapseadmin.User, error) {
@@ -45,6 +60,9 @@ func (f *fakeSynapse) ReadUser(_ context.Context, mxid string) (synapseadmin.Use
 	return u, nil
 }
 func (f *fakeSynapse) SetUserType(_ context.Context, mxid, userType string) error {
+	if f.events != nil {
+		*f.events = append(*f.events, "synapse:set_user_type:"+mxid+":"+userType)
+	}
 	u := f.users[mxid]
 	u.UserType = userType
 	f.users[mxid] = u
@@ -57,6 +75,12 @@ func (f *fakeSynapse) ReadGlobalAccountData(_ context.Context, mxid, dataType st
 	return f.accountData[mxid][dataType], nil
 }
 func (f *fakeSynapse) DeleteAllMedia(_ context.Context, mxid string) error {
+	if f.failDeleteMedia != nil {
+		return f.failDeleteMedia
+	}
+	if f.events != nil {
+		*f.events = append(*f.events, "synapse:delete_media:"+mxid)
+	}
 	f.deleted = append(f.deleted, mxid)
 	return nil
 }
@@ -171,5 +195,64 @@ func TestSweepRecoversBillingLockedTeamMembersAndInterruptedLocks(t *testing.T) 
 	// Only @interrupted_unpaid should complete its interrupted MAS lock.
 	if len(mas.locked) != 1 || mas.locked[0] != "01J00000000000000000000024" {
 		t.Fatalf("expected only @interrupted_unpaid locked, got %v", mas.locked)
+	}
+}
+
+func TestSweepFailureOrderingPreservesRetryability(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	oldLock := now.Add(-95 * 24 * time.Hour)
+	var events []string
+	mas := &fakeMAS{
+		users: []masadmin.User{
+			{ID: "01J00000000000000000000041", Username: "owner", CreatedAt: now.Add(-120 * 24 * time.Hour)},
+			{ID: "01J00000000000000000000042", Username: "recovered", CreatedAt: now.Add(-120 * 24 * time.Hour), LockedAt: &oldLock},
+			{ID: "01J00000000000000000000043", Username: "expired", CreatedAt: now.Add(-120 * 24 * time.Hour), LockedAt: &oldLock},
+		},
+		failUnlock: errors.New("temporary mas unlock error"),
+		events:     &events,
+	}
+	syn := &fakeSynapse{
+		users: map[string]synapseadmin.User{
+			"@owner:stage.telecrypt.io":     {MXID: "@owner:stage.telecrypt.io", UserType: team.UserTypeBusiness},
+			"@recovered:stage.telecrypt.io": {MXID: "@recovered:stage.telecrypt.io", UserType: team.BillingLockedUserType},
+			"@expired:stage.telecrypt.io":   {MXID: "@expired:stage.telecrypt.io", UserType: team.BillingLockedUserType},
+		},
+		accountData: map[string]map[string]map[string]any{
+			"@owner:stage.telecrypt.io":     {team.AccountDataType: {"members": []any{"@recovered:stage.telecrypt.io"}}},
+			"@recovered:stage.telecrypt.io": {team.AccountDataType: {"owner": "@owner:stage.telecrypt.io"}},
+		},
+		failDeleteMedia: errors.New("temporary synapse media error"),
+		events:          &events,
+	}
+	sw := NewLifecycleSweeper(mas, syn, nil, Config{ServerName: "stage.telecrypt.io"})
+	sw.now = func() time.Time { return now }
+
+	// First sweep hits transient errors on both paths:
+	// - @recovered must remain billing_locked (not cleared to free before MAS unlock succeeds)
+	// - @expired must NOT be deactivated in MAS before media deletion succeeds
+	if err := sw.Sweep(context.Background()); err == nil {
+		t.Fatal("expected errors on first sweep")
+	}
+	if syn.users["@recovered:stage.telecrypt.io"].UserType != team.BillingLockedUserType {
+		t.Fatalf("@recovered user_type cleared before MAS unlock: %q", syn.users["@recovered:stage.telecrypt.io"].UserType)
+	}
+	if len(mas.deactivated) != 0 {
+		t.Fatalf("@expired deactivated before media deletion succeeded: %v", mas.deactivated)
+	}
+
+	// Second sweep succeeds in exact safe order: MAS unlock -> clear billing_locked; DeleteAllMedia -> MAS deactivate.
+	mas.failUnlock = nil
+	syn.failDeleteMedia = nil
+	if err := sw.Sweep(context.Background()); err != nil {
+		t.Fatalf("second sweep failed: %v", err)
+	}
+	want := []string{
+		"mas:unlock:01J00000000000000000000042",
+		"synapse:set_user_type:@recovered:stage.telecrypt.io:free",
+		"synapse:delete_media:@expired:stage.telecrypt.io",
+		"mas:deactivate:01J00000000000000000000043",
+	}
+	if !slices.Equal(events, want) {
+		t.Fatalf("event order = %v, want %v", events, want)
 	}
 }

@@ -167,7 +167,7 @@ func (c *Client) ListUsers(ctx context.Context) ([]User, error) {
 			return nil, fmt.Errorf("masadmin: list users: %w", err)
 		}
 		for _, r := range page.Data {
-			if !validMASULID(r.ID) || !validMASUsername(r.Attributes.Username) || r.Attributes.CreatedAt.IsZero() {
+			if !ValidULID(r.ID) || !validMASUsername(r.Attributes.Username) || r.Attributes.CreatedAt.IsZero() {
 				return nil, fmt.Errorf("masadmin: list users returned an invalid user identity")
 			}
 			out = append(out, User{
@@ -210,7 +210,7 @@ func listQuery(after string) string {
 // DeactivateUser permanently removes a MAS account and asks the homeserver to erase its
 // account-owned data.
 func (c *Client) DeactivateUser(ctx context.Context, userID string) error {
-	if !validMASULID(userID) {
+	if !ValidULID(userID) {
 		return fmt.Errorf("masadmin: deactivate user: invalid user identity")
 	}
 	attrs, err := c.changeUserState(ctx, userID, "deactivate", map[string]any{"skip_erase": false})
@@ -234,7 +234,7 @@ func (c *Client) GetUserByUsername(ctx context.Context, username string) (User, 
 	if err := c.get(ctx, "/api/admin/v1/users/by-username/"+url.PathEscape(username), &out); err != nil {
 		return User{}, fmt.Errorf("masadmin: get user by username: %w", err)
 	}
-	if !validMASULID(out.Data.ID) || out.Data.Attributes.Username != username || out.Data.Attributes.CreatedAt.IsZero() {
+	if !ValidULID(out.Data.ID) || out.Data.Attributes.Username != username || out.Data.Attributes.CreatedAt.IsZero() {
 		return User{}, fmt.Errorf("masadmin: get user by username returned unexpected identity")
 	}
 	return User{
@@ -248,7 +248,7 @@ func (c *Client) GetUserByUsername(ctx context.Context, username string) (User, 
 
 // LockUser locks a MAS account so locked_at records the billing-suspension start time.
 func (c *Client) LockUser(ctx context.Context, userID string) error {
-	if !validMASULID(userID) {
+	if !ValidULID(userID) {
 		return fmt.Errorf("masadmin: lock user: invalid user identity")
 	}
 	attrs, err := c.changeUserState(ctx, userID, "lock", map[string]any{})
@@ -263,7 +263,7 @@ func (c *Client) LockUser(ctx context.Context, userID string) error {
 
 // UnlockUser clears a MAS account lock (used by Cashier only for billing_locked recovery).
 func (c *Client) UnlockUser(ctx context.Context, userID string) error {
-	if !validMASULID(userID) {
+	if !ValidULID(userID) {
 		return fmt.Errorf("masadmin: unlock user: invalid user identity")
 	}
 	attrs, err := c.changeUserState(ctx, userID, "unlock", map[string]any{})
@@ -330,10 +330,8 @@ func validMASField(value string, maxBytes int) bool {
 
 var masUsernamePattern = regexp.MustCompile(`^[0-9a-z=_+\-./]+$`)
 
-// MAS identifies users and user-email resources with canonical 26-character ULIDs. Keeping this
-// check separate from the generic field bound prevents malformed upstream identities from becoming
-// Matrix IDs or pagination cursors.
-func validMASULID(value string) bool {
+// ValidULID reports whether value is a canonical 26-character MAS ULID.
+func ValidULID(value string) bool {
 	if len(value) != 26 || value[0] > '7' {
 		return false
 	}

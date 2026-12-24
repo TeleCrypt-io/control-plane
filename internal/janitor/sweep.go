@@ -116,24 +116,26 @@ func (s *Sweeper) sweepLifecycle(ctx context.Context, users []masadmin.User) err
 				continue
 			}
 			if inPaidTeam {
-				if err := s.synapse.SetUserType(ctx, mxid, team.UserTypeFree); err != nil {
-					failures = errors.Join(failures, fmt.Errorf("janitor: clear billing_locked %s: %w", mxid, err))
-					continue
-				}
+				// Unlock MAS before clearing billing_locked so a transient MAS error stays retryable.
 				if user.LockedAt != nil {
 					if err := s.mas.UnlockUser(ctx, user.ID); err != nil && !errors.Is(err, masadmin.ErrUserNotFound) {
 						failures = errors.Join(failures, fmt.Errorf("janitor: unlock %s: %w", mxid, err))
+						continue
 					}
+				}
+				if err := s.synapse.SetUserType(ctx, mxid, team.UserTypeFree); err != nil {
+					failures = errors.Join(failures, fmt.Errorf("janitor: clear billing_locked %s: %w", mxid, err))
 				}
 				continue
 			}
 			if user.LockedAt != nil && !now.Before(user.LockedAt.Add(removalLockDelay)) {
-				if err := s.mas.DeactivateUser(ctx, user.ID); err != nil && !errors.Is(err, masadmin.ErrUserNotFound) {
-					failures = errors.Join(failures, fmt.Errorf("janitor: deactivate %s: %w", mxid, err))
-					continue
-				}
+				// Delete Synapse media before deactivating MAS so a transient Synapse error stays retryable.
 				if err := s.synapse.DeleteAllMedia(ctx, mxid); err != nil {
 					failures = errors.Join(failures, fmt.Errorf("janitor: delete media %s: %w", mxid, err))
+					continue
+				}
+				if err := s.mas.DeactivateUser(ctx, user.ID); err != nil && !errors.Is(err, masadmin.ErrUserNotFound) {
+					failures = errors.Join(failures, fmt.Errorf("janitor: deactivate %s: %w", mxid, err))
 				}
 				continue
 			}

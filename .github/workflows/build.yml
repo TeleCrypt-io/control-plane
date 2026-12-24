@@ -43,7 +43,7 @@ jobs:
       - uses: actions/setup-go@v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-      - uses: actions/setup-node@v6.0.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
       - name: Require exact tool versions
@@ -162,7 +162,7 @@ jobs:
           trap cleanup EXIT
           smoke_secret="whsec_$(printf '%s' '0123456789abcdef0123456789abcdef' | base64 -w0)"
           docker run --detach --network none --name "$cashier_name" \
-            --env SERVER_NAME=example.invalid --env BILLING_ENVIRONMENT=test \
+            --env SERVER_NAME=stage.telecrypt.io --env BILLING_ENVIRONMENT=test \
             --env SYNAPSE_ADMIN_URL=http://127.0.0.1:8008 --env SYNAPSE_ADMIN_TOKEN=smoke-synapse-token \
             --env MAS_ADMIN_URL=http://127.0.0.1:8081 \
             --env MAS_ADMIN_CLIENT_ID=01J00000000000000000000000 --env MAS_ADMIN_CLIENT_SECRET=smoke-mas-secret \

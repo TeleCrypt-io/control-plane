@@ -54,7 +54,7 @@ func testULID(seed string) string {
 }
 
 func canonicalTestULID(value string) string {
-	if validMASULID(value) {
+	if ValidULID(value) {
 		return value
 	}
 	return testULID(value)
@@ -583,8 +583,8 @@ func TestMASIdentityValidationRequiresCanonicalULIDsAndUsernames(t *testing.T) {
 		{name: "overflowing ULID", value: "8" + validID[1:], valid: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := validMASULID(test.value); got != test.valid {
-				t.Fatalf("validMASULID(%q) = %t, want %t", test.value, got, test.valid)
+			if got := ValidULID(test.value); got != test.valid {
+				t.Fatalf("ValidULID(%q) = %t, want %t", test.value, got, test.valid)
 			}
 		})
 	}

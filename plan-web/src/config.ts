@@ -18,7 +18,19 @@ export interface RuntimeConfig {
 
 export function loadConfig(env: Record<string, string | undefined> = import.meta.env): RuntimeConfig {
   const serverName = (env.VITE_SERVER_NAME ?? "telecrypt.io").trim();
-  const billingEnvironment = env.VITE_BILLING_ENVIRONMENT === "live" ? "live" : "test";
+  const rawBillingEnv = (env.VITE_BILLING_ENVIRONMENT ?? "test").trim();
+  if (rawBillingEnv !== "test" && rawBillingEnv !== "live") {
+    throw new Error(`Unsupported VITE_BILLING_ENVIRONMENT: ${rawBillingEnv}`);
+  }
+  const allowedProfile =
+    (serverName === "telecrypt.io" && (rawBillingEnv === "test" || rawBillingEnv === "live")) ||
+    (serverName === "stage.telecrypt.io" && rawBillingEnv === "test");
+  if (!allowedProfile) {
+    throw new Error(
+      `Unsupported deployment profile (${serverName}, ${rawBillingEnv}); allowed: telecrypt.io+test, telecrypt.io+live, stage.telecrypt.io+test`,
+    );
+  }
+  const billingEnvironment = rawBillingEnv;
   const dodoCheckoutBase =
     billingEnvironment === "live"
       ? "https://checkout.dodopayments.com/buy/"

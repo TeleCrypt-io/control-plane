@@ -26,9 +26,9 @@ func TestResponseErrorsDoNotLogBody(t *testing.T) {
 	}
 }
 
-func TestReadBodyIsBounded(t *testing.T) {
-	body, err := ReadBody(strings.NewReader(strings.Repeat("x", 2<<20)))
-	if err != nil || len(body) != 1<<20 {
+func TestReadAndCloseIsBounded(t *testing.T) {
+	body, readErr, closeErr := ReadAndClose(io.NopCloser(strings.NewReader(strings.Repeat("x", 2<<20))))
+	if readErr != nil || closeErr != nil || len(body) != 1<<20 {
 		t.Fatal("response read is not bounded")
 	}
 }

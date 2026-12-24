@@ -168,7 +168,7 @@ func (s *Server) handleRefund(ctx context.Context, data webhookData) error {
 	if err != nil || !found {
 		return err
 	}
-	return s.reconcileOwnerEntitlement(ctx, owner, subID)
+	return s.reconcileOwnerEntitlement(ctx, owner, subID, nil)
 }
 
 func (s *Server) handleSubscriptionEvent(ctx context.Context, subscriptionID string) error {
@@ -194,14 +194,13 @@ func (s *Server) handleSubscriptionEvent(ctx context.Context, subscriptionID str
 		owner = boundOwner
 	}
 	if isPaidStatus(sub.Status) {
-		tier, ok := s.tierForProduct(sub.ProductID)
-		if !ok {
+		if _, ok := s.tierForProduct(sub.ProductID); !ok {
 			return fmt.Errorf("%w: unconfigured product_id", errMalformedEvent)
 		}
-		return s.applyPaidTier(ctx, owner, tier)
+		return s.reconcileOwnerEntitlement(ctx, owner, "", &sub)
 	}
 	if isEndedStatus(sub.Status) {
-		return s.reconcileOwnerEntitlement(ctx, owner, "")
+		return s.reconcileOwnerEntitlement(ctx, owner, "", &sub)
 	}
 	return nil
 }
@@ -293,18 +292,18 @@ func (s *Server) applyPaidTier(ctx context.Context, mxid, tier string) error {
 	if user.Admin || user.Deactivated || user.Erased {
 		return nil
 	}
-	wasBillingLocked := user.UserType == team.BillingLockedUserType
+	// Instant recovery ONLY for TeleCrypt billing locks; never unlock deliberate operator MAS locks.
+	// Unlock MAS before updating Synapse user_type so a transient MAS error stays retryable.
+	if user.UserType == team.BillingLockedUserType {
+		if err := s.unlockMASUser(ctx, mxid); err != nil {
+			return err
+		}
+	}
 	if err := s.synapse.SetUserType(ctx, mxid, tier); err != nil {
 		if errors.Is(err, synapseadmin.ErrUserInactive) {
 			return nil
 		}
 		return err
-	}
-	// Instant recovery ONLY for TeleCrypt billing locks; never unlock deliberate operator MAS locks.
-	if wasBillingLocked {
-		if err := s.unlockMASUser(ctx, mxid); err != nil {
-			return err
-		}
 	}
 	return s.unlockBillingLockedTeamMembers(ctx, mxid, tier)
 }
@@ -363,13 +362,14 @@ func (s *Server) unlockBillingLockedTeamMembers(ctx context.Context, ownerMXID, 
 		if !team.MutualMember(memberData, ownerData, memberMXID, ownerMXID, s.cfg.ServerName, tierDef) {
 			continue
 		}
+		// Unlock MAS before clearing billing_locked so a transient MAS error does not strand the member.
+		if err := s.unlockMASUser(ctx, memberMXID); err != nil {
+			return err
+		}
 		if err := s.synapse.SetUserType(ctx, memberMXID, team.UserTypeFree); err != nil {
 			if errors.Is(err, synapseadmin.ErrUserInactive) {
 				continue
 			}
-			return err
-		}
-		if err := s.unlockMASUser(ctx, memberMXID); err != nil {
 			return err
 		}
 	}
@@ -377,9 +377,9 @@ func (s *Server) unlockBillingLockedTeamMembers(ctx context.Context, ownerMXID, 
 }
 
 // reconcileOwnerEntitlement checks all bound Dodo subscriptions on owner (excluding refundedSubID
-// when triggered by refund.succeeded) so a delayed cancellation of an older subscription never
-// downgrades a newer active replacement subscription.
-func (s *Server) reconcileOwnerEntitlement(ctx context.Context, mxid, refundedSubID string) error {
+// when triggered by refund.succeeded) so a delayed cancellation or renewal of an older lower-tier
+// subscription never downgrades a newer active higher-tier subscription.
+func (s *Server) reconcileOwnerEntitlement(ctx context.Context, mxid, refundedSubID string, known *DodoSubscription) error {
 	if s.isProtected(mxid) {
 		return nil
 	}
@@ -399,12 +399,17 @@ func (s *Server) reconcileOwnerEntitlement(ctx context.Context, mxid, refundedSu
 		if ext.AuthProvider != team.DodoExternalProvider || ext.ExternalID == "" || ext.ExternalID == refundedSubID {
 			continue
 		}
-		sub, err := s.dodo.GetSubscription(ctx, ext.ExternalID)
-		if errors.Is(err, ErrDodoNotFound) {
-			continue
-		}
-		if err != nil {
-			return err
+		var sub DodoSubscription
+		if known != nil && ext.ExternalID == known.SubscriptionID {
+			sub = *known
+		} else {
+			sub, err = s.dodo.GetSubscription(ctx, ext.ExternalID)
+			if errors.Is(err, ErrDodoNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
 		}
 		if !isPaidStatus(sub.Status) {
 			continue

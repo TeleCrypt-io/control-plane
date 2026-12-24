@@ -42,6 +42,15 @@ func TestLoadCashierValidAndProfileDefaults(t *testing.T) {
 	if cfg.DodoAPIBaseURL != "https://test.dodopayments.com" {
 		t.Fatalf("DodoAPIBaseURL = %q", cfg.DodoAPIBaseURL)
 	}
+	t.Setenv("SERVER_NAME", "telecrypt.io")
+	t.Setenv("BILLING_ENVIRONMENT", "test")
+	cfg, err = LoadCashier()
+	if err != nil {
+		t.Fatalf("LoadCashier production test: %v", err)
+	}
+	if cfg.DodoAPIBaseURL != "https://test.dodopayments.com" {
+		t.Fatalf("DodoAPIBaseURL production test = %q", cfg.DodoAPIBaseURL)
+	}
 	t.Setenv("BILLING_ENVIRONMENT", "live")
 	cfg, err = LoadCashier()
 	if err != nil {
@@ -67,6 +76,18 @@ func TestLoadCashierRejectsInvalidInputs(t *testing.T) {
 	t.Setenv("BILLING_ENVIRONMENT", "staging")
 	if _, err := LoadCashier(); err == nil {
 		t.Fatal("expected invalid billing environment error")
+	}
+	setCashierEnv(t)
+	t.Setenv("SERVER_NAME", "stage.telecrypt.io")
+	t.Setenv("BILLING_ENVIRONMENT", "live")
+	if _, err := LoadCashier(); err == nil || !strings.Contains(err.Error(), "deployment profile") {
+		t.Fatalf("expected stage+live profile error, got %v", err)
+	}
+	setCashierEnv(t)
+	t.Setenv("SERVER_NAME", "example.invalid")
+	t.Setenv("BILLING_ENVIRONMENT", "test")
+	if _, err := LoadCashier(); err == nil || !strings.Contains(err.Error(), "deployment profile") {
+		t.Fatalf("expected unsupported server profile error, got %v", err)
 	}
 }
 
