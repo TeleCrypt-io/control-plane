@@ -9,7 +9,7 @@ export function isFramed(win: Window = window): boolean {
 export function enforceFrameGuard(win: Window = window, doc: Document = document): boolean {
   if (!isFramed(win)) return false;
   doc.title = "418 I'm a teapot";
-  doc.body.innerHTML = "";
+  doc.body.replaceChildren();
   doc.body.style.background = "#ffffff";
   doc.body.style.color = "#000000";
   doc.body.style.margin = "24px";

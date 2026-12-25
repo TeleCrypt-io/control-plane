@@ -13,6 +13,26 @@ import {
   type TeamAccountData,
 } from "./plan";
 
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  attrs?: Record<string, string>,
+  ...children: (Node | string)[]
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === "class") node.className = v;
+      else node.setAttribute(k, v);
+    }
+  }
+  node.append(...children);
+  return node;
+}
+
+function renderCardHeading(eyebrow: string, title: string, titleTag: "h1" | "h2" = "h2"): HTMLElement {
+  return el("div", { class: "card-heading" }, el("div", undefined, el("p", { class: "eyebrow" }, eyebrow), el(titleTag, undefined, title)));
+}
+
 function withBrowserAccountDataLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
   if (locks && typeof locks.request === "function") {
@@ -45,8 +65,12 @@ if (!enforceFrameGuard()) {
     list.className = "member-list";
     for (const tier of cfg.tiers) {
       const li = document.createElement("li");
-      const info = document.createElement("span");
-      info.innerHTML = `<strong>${tier.name}</strong> — ${tier.priceLabel} · ${tier.storageLabel} · up to ${tier.seatLimit} members`;
+      const info = el(
+        "span",
+        undefined,
+        el("strong", undefined, tier.name),
+        ` — ${tier.priceLabel} · ${tier.storageLabel} · up to ${tier.seatLimit} members`,
+      );
       const btn = document.createElement("button");
       btn.className = buttonClass;
       btn.textContent = buttonLabel;
@@ -62,10 +86,13 @@ if (!enforceFrameGuard()) {
     const header = document.createElement("header");
     header.className = "topbar";
 
-    const brand = document.createElement("a");
-    brand.className = "brand";
-    brand.href = "https://www.telecrypt.io";
-    brand.innerHTML = `<img class="tc-brand-mark" src="https://www.telecrypt.io/logo-mark.png" alt="" /><span>TeleCrypt<span class="brand-tld">.io</span></span><span class="brand-section">Plan</span>`;
+    const brand = el(
+      "a",
+      { class: "brand", href: "https://www.telecrypt.io" },
+      el("img", { class: "tc-brand-mark", src: "https://www.telecrypt.io/logo-mark.png", alt: "" }),
+      el("span", undefined, "TeleCrypt", el("span", { class: "brand-tld" }, ".io")),
+      el("span", { class: "brand-section" }, "Plan"),
+    );
     header.append(brand);
 
     if (session) {
@@ -104,14 +131,16 @@ if (!enforceFrameGuard()) {
 
   const renderSandboxBanner = (): HTMLElement | null => {
     if (cfg.billingEnvironment !== "test") return null;
-    const banner = document.createElement("div");
-    banner.className = "sandbox-banner";
-    banner.innerHTML = `<strong>TEST BILLING MODE</strong><span>Payments use Dodo test checkout (${cfg.serverName}).</span>`;
-    return banner;
+    return el(
+      "div",
+      { class: "sandbox-banner" },
+      el("strong", undefined, "TEST BILLING MODE"),
+      el("span", undefined, `Payments use Dodo test checkout (${cfg.serverName}).`),
+    );
   };
 
   const render = () => {
-    root.innerHTML = "";
+    root.replaceChildren();
     const app = document.createElement("div");
     app.className = "plan-app";
     app.append(renderTopbar());
@@ -178,11 +207,24 @@ if (!enforceFrameGuard()) {
       const unlockCard = document.createElement("section");
       unlockCard.className = "tc-surface card";
       unlockCard.style.marginTop = "1.25rem";
-      unlockCard.innerHTML = `<div class="card-heading"><div><p class="eyebrow">Suspended Account</p><h2>Unlock a Billing-Locked Account</h2></div></div><p class="muted">If your account was locked after the unpaid period, enter your TeleCrypt username or Matrix ID and pay on Dodo using the same verified email address registered on your TeleCrypt account.</p>`;
-      const unlockInputWrap = document.createElement("div");
-      unlockInputWrap.className = "add-member";
-      unlockInputWrap.innerHTML = `<label>TeleCrypt username or Matrix ID<div><input class="tc-field" type="text" placeholder="username or @user:${cfg.serverName}" /></div></label>`;
-      const unlockInput = unlockInputWrap.querySelector("input")!;
+      unlockCard.append(
+        renderCardHeading("Suspended Account", "Unlock a Billing-Locked Account"),
+        el(
+          "p",
+          { class: "muted" },
+          "If your account was locked after the unpaid period, enter your TeleCrypt username or Matrix ID and pay on Dodo using the same verified email address registered on your TeleCrypt account.",
+        ),
+      );
+      const unlockInput = el("input", {
+        class: "tc-field",
+        type: "text",
+        placeholder: `username or @user:${cfg.serverName}`,
+      });
+      const unlockInputWrap = el(
+        "div",
+        { class: "add-member" },
+        el("label", undefined, "TeleCrypt username or Matrix ID", el("div", undefined, unlockInput)),
+      );
       unlockInput.value = unlockDraft;
       unlockInput.oninput = () => {
         unlockDraft = unlockInput.value;
@@ -217,9 +259,11 @@ if (!enforceFrameGuard()) {
       return;
     }
 
-    const heading = document.createElement("div");
-    heading.className = "page-heading";
-    heading.innerHTML = `<div><p class="eyebrow">Account & Team</p><h1>Plan & Membership</h1></div>`;
+    const heading = el(
+      "div",
+      { class: "page-heading" },
+      el("div", undefined, el("p", { class: "eyebrow" }, "Account & Team"), el("h1", undefined, "Plan & Membership")),
+    );
     if (cfg.dodoPortalUrl) {
       const portal = document.createElement("a");
       portal.className = "btn";
@@ -268,7 +312,14 @@ if (!enforceFrameGuard()) {
     // Card 1: Buy / Upgrade Plan (Owners only)
     const plansCard = document.createElement("section");
     plansCard.className = "tc-surface card";
-    plansCard.innerHTML = `<div class="card-heading"><div><p class="eyebrow">Owners</p><h2>Choose a Paid Plan</h2></div></div><p class="muted">Only the team owner buys a subscription. Clicking Buy records a one-time checkout reference in your private Matrix account data and opens Dodo checkout.</p>`;
+    plansCard.append(
+      renderCardHeading("Owners", "Choose a Paid Plan"),
+      el(
+        "p",
+        { class: "muted" },
+        "Only the team owner buys a subscription. Clicking Buy records a one-time checkout reference in your private Matrix account data and opens Dodo checkout.",
+      ),
+    );
     plansCard.append(
       renderTierList("Buy", "btn btn-primary btn-sm", async (tier) => {
         if (!session || busy) return;
@@ -318,7 +369,7 @@ if (!enforceFrameGuard()) {
     // Card 2: Mutual-Consent Team Membership
     const teamCard = document.createElement("section");
     teamCard.className = "tc-surface card";
-    teamCard.innerHTML = `<div class="card-heading"><div><p class="eyebrow">Mutual Consent</p><h2>Team Membership</h2></div></div>`;
+    teamCard.append(renderCardHeading("Mutual Consent", "Team Membership"));
 
     const members = normalizeMembers(teamData.members, session.userId, cfg.serverName);
     const owner = normalizeOwner(teamData.owner, session.userId, cfg.serverName);
@@ -361,11 +412,13 @@ if (!enforceFrameGuard()) {
     }
     teamCard.append(memberList);
 
-    const addForm = document.createElement("form");
-    addForm.className = "add-member";
-    addForm.innerHTML = `<label>Add team member Matrix ID<div><input class="tc-field" type="text" placeholder="@member:${cfg.serverName}" /><button class="btn btn-sm" type="submit">Add</button></div></label>`;
-    const addInput = addForm.querySelector("input")!;
-    const addSubmit = addForm.querySelector("button")!;
+    const addInput = el("input", { class: "tc-field", type: "text", placeholder: `@member:${cfg.serverName}` });
+    const addSubmit = el("button", { class: "btn btn-sm", type: "submit" }, "Add");
+    const addForm = el(
+      "form",
+      { class: "add-member" },
+      el("label", undefined, "Add team member Matrix ID", el("div", undefined, addInput, addSubmit)),
+    );
     addInput.value = addMemberDraft;
     addInput.oninput = () => {
       addMemberDraft = addInput.value;
@@ -405,11 +458,13 @@ if (!enforceFrameGuard()) {
     sep.className = "team-sep";
     teamCard.append(sep);
 
-    const joinForm = document.createElement("form");
-    joinForm.className = "add-member";
-    joinForm.innerHTML = `<label>Join a paying owner's team (your consent)<div><input class="tc-field" type="text" placeholder="@owner:${cfg.serverName}" /><button class="btn btn-sm" type="submit">Save</button></div></label>`;
-    const joinInput = joinForm.querySelector("input")!;
-    const joinSubmit = joinForm.querySelector("button")!;
+    const joinInput = el("input", { class: "tc-field", type: "text", placeholder: `@owner:${cfg.serverName}` });
+    const joinSubmit = el("button", { class: "btn btn-sm", type: "submit" }, "Save");
+    const joinForm = el(
+      "form",
+      { class: "add-member" },
+      el("label", undefined, "Join a paying owner's team (your consent)", el("div", undefined, joinInput, joinSubmit)),
+    );
     joinInput.value = joinOwnerDraft ?? owner;
     joinInput.oninput = () => {
       joinOwnerDraft = joinInput.value;

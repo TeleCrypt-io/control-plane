@@ -9,8 +9,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/cashier ./cmd/cashier
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/janitor ./cmd/janitor
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/controlplane ./cmd/controlplane
 
 # Zero-DB webhook-only Cashier and scheduled Janitor share one minimal scratch runtime.
 # GitHub Actions publishes tc_controller separately as a standalone module for stock Synapse.
@@ -24,7 +23,6 @@ LABEL io.telecrypt.config-contract="2"
 COPY --from=controlplane-build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY LICENSE /LICENSE
 COPY NOTICE /NOTICE
-COPY --from=controlplane-build /out/cashier /cashier
-COPY --from=controlplane-build /out/janitor /janitor
+COPY --from=controlplane-build /out/controlplane /controlplane
 USER 991:991
-CMD ["/cashier"]
+CMD ["/controlplane", "cashier"]

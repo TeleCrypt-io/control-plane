@@ -1,9 +1,10 @@
-// Command cashier runs TeleCrypt's private webhook-only Dodo billing worker.
+// Command controlplane runs TeleCrypt's private Cashier webhook server or scheduled Janitor sweep.
 package main
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -15,18 +16,46 @@ import (
 	"github.com/TeleCrypt-io/controlplane/internal/cashier"
 	"github.com/TeleCrypt-io/controlplane/internal/config"
 	"github.com/TeleCrypt-io/controlplane/internal/httpx"
+	"github.com/TeleCrypt-io/controlplane/internal/janitor"
 	"github.com/TeleCrypt-io/controlplane/internal/masadmin"
 	"github.com/TeleCrypt-io/controlplane/internal/synapseadmin"
 )
 
+const janitorSMTPPort = "587"
+
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
-		if err := runHealthcheck(); err != nil {
-			os.Exit(1)
-		}
-		return
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: controlplane <cashier|janitor|healthcheck>")
+		os.Exit(2)
 	}
-	if err := run(); err != nil {
+	var err error
+	switch os.Args[1] {
+	case "cashier":
+		if len(os.Args) == 3 && os.Args[2] == "healthcheck" {
+			err = runHealthcheck()
+		} else if len(os.Args) == 2 {
+			err = runCashier()
+		} else {
+			fmt.Fprintln(os.Stderr, "usage: controlplane cashier [healthcheck]")
+			os.Exit(2)
+		}
+	case "janitor":
+		if len(os.Args) != 2 {
+			fmt.Fprintln(os.Stderr, "usage: controlplane janitor")
+			os.Exit(2)
+		}
+		err = runJanitor()
+	case "healthcheck":
+		if len(os.Args) != 2 {
+			fmt.Fprintln(os.Stderr, "usage: controlplane healthcheck")
+			os.Exit(2)
+		}
+		err = runHealthcheck()
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q; expected cashier, janitor, or healthcheck\n", os.Args[1])
+		os.Exit(2)
+	}
+	if err != nil {
 		os.Exit(1)
 	}
 }
@@ -57,7 +86,7 @@ func runHealthcheck() error {
 	return errors.Join(readErr, closeErr)
 }
 
-func run() error {
+func runCashier() error {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	cfg, err := config.LoadCashier()
 	if err != nil {
@@ -109,4 +138,48 @@ func run() error {
 		defer cancel()
 		return httpSrv.Shutdown(shutdownCtx)
 	}
+}
+
+func runJanitor() error {
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	cfg, err := config.LoadJanitor()
+	if err != nil {
+		slog.Error("config", "error", err.Error())
+		return err
+	}
+	if cfg.LifecycleLockFile == "" {
+		slog.Warn("LIFECYCLE_LOCK_FILE is unset; Cashier/Janitor cross-process lifecycle lock is disabled")
+	}
+
+	signalCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(signalCtx, 10*time.Minute)
+	defer cancel()
+
+	masClient := masadmin.NewClient(cfg.MASAdminURL, cfg.MASAdminClientID, cfg.MASAdminClientSecret)
+	synapseClient := synapseadmin.NewClient(cfg.SynapseAdminURL, cfg.SynapseAdminToken)
+	var mailer janitor.Mailer
+	if cfg.OperatorEmail != "" {
+		mailer = &janitor.SMTPMailer{
+			Host:      cfg.SMTPHost,
+			Port:      janitorSMTPPort,
+			HelloHost: cfg.ServerName,
+			Username:  cfg.SMTPUsername,
+			Password:  cfg.SMTPPassword,
+			From:      cfg.SMTPFrom,
+		}
+	}
+	sweeper := janitor.NewLifecycleSweeper(masClient, synapseClient, mailer, janitor.Config{
+		ServerName:        cfg.ServerName,
+		OperatorEmail:     cfg.OperatorEmail,
+		ProtectedMXIDs:    cfg.ProtectedMXIDs,
+		LifecycleLockFile: cfg.LifecycleLockFile,
+	})
+
+	if err := sweeper.Sweep(ctx); err != nil {
+		slog.Error("sweep", "error", err.Error())
+		return err
+	}
+	slog.Info("janitor sweep complete")
+	return nil
 }
