@@ -8,9 +8,12 @@ on:
         required: true
         default: "telecrypt.io"
       billing_environment:
-        description: "Billing environment (test or live)"
+        description: "Billing environment (test or live — must be selected explicitly)"
         required: true
-        default: "test"
+        type: choice
+        options:
+          - test
+          - live
       custom_domain:
         description: "GitHub Pages custom domain CNAME"
         required: true
@@ -73,7 +76,7 @@ jobs:
           VITE_DODO_PRODUCT_ID_MAX: ${{ inputs.dodo_product_id_max }}
         run: |
           set -euo pipefail
-          npm ci
+          npm ci --ignore-scripts
           npm test
           node --input-type=module -e '
             import { loadConfig } from "./src/config.ts";

@@ -1,5 +1,5 @@
 import "./plan.css";
-import { loadConfig } from "./config";
+import { loadConfig, type PlanTierDef } from "./config";
 import { enforceFrameGuard } from "./frameGuard";
 import { readTeamAccountData, SessionExpiredError, writeCheckoutReference, writeTeamAccountData } from "./matrix";
 import { clearSession, completeLoginIfCallback, currentRedirectUri, loadSession, logout, startLogin, type Session } from "./oidc";
@@ -13,6 +13,14 @@ import {
   type TeamAccountData,
 } from "./plan";
 
+function withBrowserAccountDataLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
+  if (locks && typeof locks.request === "function") {
+    return locks.request(key, fn);
+  }
+  return fn();
+}
+
 if (!enforceFrameGuard()) {
   const cfg = loadConfig();
   const root = document.getElementById("root")!;
@@ -21,8 +29,34 @@ if (!enforceFrameGuard()) {
   let teamData: TeamAccountData = {};
   let statusError = "";
   let statusNotice = "";
+  let unlockError = "";
+  let unlockDraft = "";
+  let addMemberDraft = "";
+  let joinOwnerDraft: string | null = null;
   let logoutFailed = false;
   let busy = false;
+
+  const renderTierList = (
+    buttonLabel: string,
+    buttonClass: string,
+    onSelect: (tier: PlanTierDef) => void | Promise<void>,
+  ): HTMLUListElement => {
+    const list = document.createElement("ul");
+    list.className = "member-list";
+    for (const tier of cfg.tiers) {
+      const li = document.createElement("li");
+      const info = document.createElement("span");
+      info.innerHTML = `<strong>${tier.name}</strong> — ${tier.priceLabel} · ${tier.storageLabel} · up to ${tier.seatLimit} members`;
+      const btn = document.createElement("button");
+      btn.className = buttonClass;
+      btn.textContent = buttonLabel;
+      btn.disabled = busy || !tier.productId;
+      btn.onclick = () => void onSelect(tier);
+      li.append(info, btn);
+      list.append(li);
+    }
+    return list;
+  };
 
   const renderTopbar = (): HTMLElement => {
     const header = document.createElement("header");
@@ -53,6 +87,8 @@ if (!enforceFrameGuard()) {
           await logout(session);
           session = null;
           teamData = {};
+          addMemberDraft = "";
+          joinOwnerDraft = null;
         } catch (err) {
           logoutFailed = true;
           statusError = err instanceof Error ? err.message : "Server sign-out failed.";
@@ -102,6 +138,7 @@ if (!enforceFrameGuard()) {
       loginBtn.disabled = busy;
       loginBtn.onclick = async () => {
         statusError = "";
+        unlockError = "";
         busy = true;
         render();
         try {
@@ -146,34 +183,33 @@ if (!enforceFrameGuard()) {
       unlockInputWrap.className = "add-member";
       unlockInputWrap.innerHTML = `<label>TeleCrypt username or Matrix ID<div><input class="tc-field" type="text" placeholder="username or @user:${cfg.serverName}" /></div></label>`;
       const unlockInput = unlockInputWrap.querySelector("input")!;
+      unlockInput.value = unlockDraft;
+      unlockInput.oninput = () => {
+        unlockDraft = unlockInput.value;
+      };
       unlockCard.append(unlockInputWrap);
-
-      const unlockList = document.createElement("ul");
-      unlockList.className = "member-list";
-      for (const tier of cfg.tiers) {
-        const li = document.createElement("li");
-        const info = document.createElement("span");
-        info.innerHTML = `<strong>${tier.name}</strong> — ${tier.priceLabel} · ${tier.storageLabel} · up to ${tier.seatLimit} members`;
-        const btn = document.createElement("button");
-        btn.className = "btn btn-sm";
-        btn.textContent = "Unlock & Buy";
-        btn.disabled = busy || !tier.productId;
-        btn.onclick = () => {
-          const mxid = normalizeLocalInputToMXID(unlockInput.value, cfg.serverName);
+      if (unlockError) {
+        const err = document.createElement("p");
+        err.className = "error";
+        err.textContent = unlockError;
+        unlockCard.append(err);
+      }
+      unlockCard.append(
+        renderTierList("Unlock & Buy", "btn btn-sm", (tier) => {
+          unlockDraft = unlockInput.value;
+          const mxid = normalizeLocalInputToMXID(unlockDraft, cfg.serverName);
           if (!mxid) {
-            statusError = `Enter a valid local username or Matrix ID like @user:${cfg.serverName}.`;
+            unlockError = `Enter a valid local username or Matrix ID like @user:${cfg.serverName}.`;
             render();
             return;
           }
+          unlockError = "";
           const returnUrl = new URL(currentRedirectUri());
           returnUrl.searchParams.set("checkout", "submitted");
           const url = buildStaticCheckoutUrl(cfg.dodoCheckoutBase, tier.productId, mxid, undefined, returnUrl.toString());
           window.location.assign(url);
-        };
-        li.append(info, btn);
-        unlockList.append(li);
-      }
-      unlockCard.append(unlockList);
+        }),
+      );
       main.append(unlockCard);
 
       app.append(main);
@@ -208,6 +244,8 @@ if (!enforceFrameGuard()) {
           clearSession();
           session = null;
           teamData = {};
+          addMemberDraft = "";
+          joinOwnerDraft = null;
           statusError = "";
           statusNotice = "";
           logoutFailed = false;
@@ -231,35 +269,29 @@ if (!enforceFrameGuard()) {
     const plansCard = document.createElement("section");
     plansCard.className = "tc-surface card";
     plansCard.innerHTML = `<div class="card-heading"><div><p class="eyebrow">Owners</p><h2>Choose a Paid Plan</h2></div></div><p class="muted">Only the team owner buys a subscription. Clicking Buy records a one-time checkout reference in your private Matrix account data and opens Dodo checkout.</p>`;
-    const tierList = document.createElement("ul");
-    tierList.className = "member-list";
-    for (const tier of cfg.tiers) {
-      const li = document.createElement("li");
-      const info = document.createElement("span");
-      info.innerHTML = `<strong>${tier.name}</strong> — ${tier.priceLabel} · ${tier.storageLabel} · up to ${tier.seatLimit} members`;
-      const btn = document.createElement("button");
-      btn.className = "btn btn-primary btn-sm";
-      btn.textContent = "Buy";
-      btn.disabled = busy || !tier.productId;
-      btn.onclick = async () => {
-        if (!session) return;
+    plansCard.append(
+      renderTierList("Buy", "btn btn-primary btn-sm", async (tier) => {
+        if (!session || busy) return;
         statusError = "";
         statusNotice = "";
         busy = true;
         render();
         try {
           const ref = generateCheckoutRef();
-          await writeCheckoutReference(
-            cfg.backendOrigin,
-            session,
-            {
-              ref,
-              product_id: tier.productId,
-              created_at: new Date().toISOString(),
-            },
-            (next) => {
-              session = next;
-            },
+          const currentSession = session;
+          await withBrowserAccountDataLock(`telecrypt-plan:checkout:${currentSession.userId}`, () =>
+            writeCheckoutReference(
+              cfg.backendOrigin,
+              session!,
+              {
+                ref,
+                product_id: tier.productId,
+                created_at: new Date().toISOString(),
+              },
+              (next) => {
+                session = next;
+              },
+            ),
           );
           const returnUrl = new URL(currentRedirectUri());
           returnUrl.searchParams.set("checkout", "submitted");
@@ -280,11 +312,8 @@ if (!enforceFrameGuard()) {
           busy = false;
           render();
         }
-      };
-      li.append(info, btn);
-      tierList.append(li);
-    }
-    plansCard.append(tierList);
+      }),
+    );
 
     // Card 2: Mutual-Consent Team Membership
     const teamCard = document.createElement("section");
@@ -337,12 +366,17 @@ if (!enforceFrameGuard()) {
     addForm.innerHTML = `<label>Add team member Matrix ID<div><input class="tc-field" type="text" placeholder="@member:${cfg.serverName}" /><button class="btn btn-sm" type="submit">Add</button></div></label>`;
     const addInput = addForm.querySelector("input")!;
     const addSubmit = addForm.querySelector("button")!;
+    addInput.value = addMemberDraft;
+    addInput.oninput = () => {
+      addMemberDraft = addInput.value;
+    };
     addInput.disabled = busy;
     addSubmit.disabled = busy;
     addForm.onsubmit = async (e) => {
       e.preventDefault();
       if (!session || busy) return;
-      const candidate = addInput.value.trim();
+      addMemberDraft = addInput.value;
+      const candidate = addMemberDraft.trim();
       if (!isValidLocalMXID(candidate, cfg.serverName) || candidate === session.userId) {
         statusError = `Enter a valid local Matrix ID like @user:${cfg.serverName}.`;
         render();
@@ -353,13 +387,17 @@ if (!enforceFrameGuard()) {
         render();
         return;
       }
-      await mutateTeam(
+      const saved = await mutateTeam(
         (fresh, selfId) => {
           const current = normalizeMembers(fresh.members, selfId, cfg.serverName);
           return current.includes(candidate) ? fresh : { ...fresh, members: [...current, candidate] };
         },
         "Member added. Ask them to confirm your Matrix ID in Plan.",
       );
+      if (saved) {
+        addMemberDraft = "";
+        render();
+      }
     };
     teamCard.append(addForm);
 
@@ -372,19 +410,27 @@ if (!enforceFrameGuard()) {
     joinForm.innerHTML = `<label>Join a paying owner's team (your consent)<div><input class="tc-field" type="text" placeholder="@owner:${cfg.serverName}" /><button class="btn btn-sm" type="submit">Save</button></div></label>`;
     const joinInput = joinForm.querySelector("input")!;
     const joinSubmit = joinForm.querySelector("button")!;
-    joinInput.value = owner;
+    joinInput.value = joinOwnerDraft ?? owner;
+    joinInput.oninput = () => {
+      joinOwnerDraft = joinInput.value;
+    };
     joinInput.disabled = busy;
     joinSubmit.disabled = busy;
     joinForm.onsubmit = async (e) => {
       e.preventDefault();
       if (!session || busy) return;
-      const candidate = joinInput.value.trim();
+      joinOwnerDraft = joinInput.value;
+      const candidate = joinOwnerDraft.trim();
       if (candidate === "") {
-        await mutateTeam((fresh) => {
+        const saved = await mutateTeam((fresh) => {
           const next: TeamAccountData = { ...fresh };
           delete next.owner;
           return next;
         }, "Cleared team owner.");
+        if (saved) {
+          joinOwnerDraft = null;
+          render();
+        }
         return;
       }
       if (!isValidLocalMXID(candidate, cfg.serverName) || candidate === session.userId) {
@@ -392,7 +438,11 @@ if (!enforceFrameGuard()) {
         render();
         return;
       }
-      await mutateTeam((fresh) => ({ ...fresh, owner: candidate }), `Confirmed team owner ${candidate}.`);
+      const saved = await mutateTeam((fresh) => ({ ...fresh, owner: candidate }), `Confirmed team owner ${candidate}.`);
+      if (saved) {
+        joinOwnerDraft = null;
+        render();
+      }
     };
     teamCard.append(joinForm);
 
@@ -402,30 +452,35 @@ if (!enforceFrameGuard()) {
     root.append(app);
   };
 
-  // Refresh authoritative Matrix account_data immediately before every edit so concurrent tabs
-  // merge their intended delta instead of silently overwriting each other.
-  const mutateTeam = async (apply: (fresh: TeamAccountData, selfId: string) => TeamAccountData, message: string) => {
-    if (!session) return;
+  // Serialize same-browser read-modify-write mutations via Web Locks so concurrent tabs
+  // merge their intended delta instead of overwriting each other.
+  const mutateTeam = async (apply: (fresh: TeamAccountData, selfId: string) => TeamAccountData, message: string): Promise<boolean> => {
+    if (!session) return false;
     statusError = "";
     statusNotice = "";
     busy = true;
     render();
     try {
-      const fresh = await readTeamAccountData(cfg.backendOrigin, session, (updated) => {
-        session = updated;
+      const currentSession = session;
+      await withBrowserAccountDataLock(`telecrypt-plan:team:${currentSession.userId}`, async () => {
+        const fresh = await readTeamAccountData(cfg.backendOrigin, session!, (updated) => {
+          session = updated;
+        });
+        const next = apply(fresh, session!.userId);
+        await writeTeamAccountData(cfg.backendOrigin, session!, next, (updated) => {
+          session = updated;
+        });
+        teamData = next;
       });
-      const next = apply(fresh, session.userId);
-      await writeTeamAccountData(cfg.backendOrigin, session, next, (updated) => {
-        session = updated;
-      });
-      teamData = next;
       statusNotice = message;
+      return true;
     } catch (err) {
       if (err instanceof SessionExpiredError) {
         session = null;
         teamData = {};
       }
       statusError = err instanceof Error ? err.message : "Could not save team data.";
+      return false;
     } finally {
       busy = false;
       render();

@@ -15,14 +15,15 @@ import (
 )
 
 type fakeMAS struct {
-	users       []masadmin.User
-	liveByName  map[string]masadmin.User
-	locked      []string
-	unlocked    []string
-	deactivated []string
-	failUnlock  error
-	events      *[]string
-	onGetUser   func(username string)
+	users          []masadmin.User
+	liveByName     map[string]masadmin.User
+	locked         []string
+	unlocked       []string
+	deactivated    []string
+	failUnlock     error
+	failDeactivate error
+	events         *[]string
+	onGetUser      func(username string)
 }
 
 func (f *fakeMAS) ListUsers(context.Context) ([]masadmin.User, error) { return f.users, nil }
@@ -57,6 +58,9 @@ func (f *fakeMAS) UnlockUser(_ context.Context, id string) error {
 	return nil
 }
 func (f *fakeMAS) DeactivateUser(_ context.Context, id string) error {
+	if f.failDeactivate != nil {
+		return f.failDeactivate
+	}
 	if f.events != nil {
 		*f.events = append(*f.events, "mas:deactivate:"+id)
 	}
@@ -402,5 +406,52 @@ func TestSweepRereadsInsideLockSoConcurrentCashierRecoveryPreventsDeletionAndLoc
 	}
 	if syn.users["@recovering90d:stage.telecrypt.io"].UserType != team.UserTypeTeam || syn.users["@paying48h:stage.telecrypt.io"].UserType != team.UserTypeTeam {
 		t.Fatalf("recovered paid user_types overwritten: %+v", syn.users)
+	}
+}
+
+func TestSweepRequiresConfirmedDeactivationAndExcludesSuspendedOwnerAndProtectedDigest(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	oldLock := now.Add(-95 * 24 * time.Hour)
+	mas := &fakeMAS{
+		users: []masadmin.User{
+			{ID: "01J00000000000000000000081", Username: "susowner", CreatedAt: now.Add(-120 * 24 * time.Hour)},
+			{ID: "01J00000000000000000000082", Username: "teammate", CreatedAt: now.Add(-120 * 24 * time.Hour), LockedAt: &oldLock},
+			{ID: "01J00000000000000000000083", Username: "ambiguous", CreatedAt: now.Add(-120 * 24 * time.Hour), LockedAt: &oldLock},
+			{ID: "01J00000000000000000000084", Username: "cashier", CreatedAt: now.Add(-2 * time.Hour)},
+		},
+		failDeactivate: masadmin.ErrUserNotFound,
+	}
+	syn := &fakeSynapse{
+		users: map[string]synapseadmin.User{
+			"@susowner:stage.telecrypt.io":  {MXID: "@susowner:stage.telecrypt.io", UserType: team.UserTypeBusiness, Suspended: true},
+			"@teammate:stage.telecrypt.io":  {MXID: "@teammate:stage.telecrypt.io", UserType: team.BillingLockedUserType},
+			"@ambiguous:stage.telecrypt.io": {MXID: "@ambiguous:stage.telecrypt.io", UserType: team.BillingLockedUserType},
+		},
+		accountData: map[string]map[string]map[string]any{
+			"@susowner:stage.telecrypt.io": {team.AccountDataType: {"members": []any{"@teammate:stage.telecrypt.io"}}},
+			"@teammate:stage.telecrypt.io": {team.AccountDataType: {"owner": "@susowner:stage.telecrypt.io"}},
+		},
+	}
+	mailer := &fakeMailer{}
+	sw := NewLifecycleSweeper(mas, syn, mailer, Config{
+		ServerName:     "stage.telecrypt.io",
+		OperatorEmail:  "ops@telecrypt.io",
+		ProtectedMXIDs: []string{"@cashier:stage.telecrypt.io"},
+	})
+	sw.now = func() time.Time { return now }
+
+	if err := sw.Sweep(context.Background()); err == nil {
+		t.Fatal("expected error when DeactivateUser returns ErrUserNotFound")
+	}
+	// Member of suspended owner must NOT be unlocked, and ambiguous deactivation must NOT wipe media.
+	if len(mas.unlocked) != 0 {
+		t.Fatalf("member of suspended owner was unlocked: %v", mas.unlocked)
+	}
+	if len(syn.deleted) != 0 {
+		t.Fatalf("media deleted without confirmed deactivation: %v", syn.deleted)
+	}
+	// Protected account created within 24h must not trigger signup digest.
+	if mailer.sent != 0 {
+		t.Fatalf("expected 0 digest emails for protected-only signup, got %d", mailer.sent)
 	}
 }

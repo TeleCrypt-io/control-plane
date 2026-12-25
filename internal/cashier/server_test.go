@@ -23,9 +23,10 @@ import (
 )
 
 type fakeDodo struct {
-	subs        map[string]DodoSubscription
-	payments    map[string]DodoPayment
-	subPayments map[string][]DodoPayment
+	subs            map[string]DodoSubscription
+	payments        map[string]DodoPayment
+	subPayments     map[string][]DodoPayment
+	failSubPayments map[string]error
 }
 
 func (f *fakeDodo) GetSubscription(_ context.Context, id string) (DodoSubscription, error) {
@@ -45,6 +46,9 @@ func (f *fakeDodo) GetPayment(_ context.Context, id string) (DodoPayment, error)
 }
 
 func (f *fakeDodo) ListSubscriptionPayments(_ context.Context, subID string) ([]DodoPayment, error) {
+	if err := f.failSubPayments[subID]; err != nil {
+		return nil, err
+	}
 	if f.subPayments != nil {
 		if list, ok := f.subPayments[subID]; ok {
 			return list, nil
@@ -113,12 +117,28 @@ func (f *fakeSynapse) UserByExternalID(_ context.Context, provider, externalID s
 	return "", false, nil
 }
 
-func (f *fakeSynapse) BindExternalID(_ context.Context, mxid, provider, externalID string) error {
+func (f *fakeSynapse) BindExternalID(_ context.Context, mxid, provider, externalID string, prune ...string) error {
 	if existing, found, _ := f.UserByExternalID(context.Background(), provider, externalID); found && existing != mxid {
 		return synapseadmin.ErrExternalIDConflict
 	}
+	pruneSet := map[string]struct{}{}
+	for _, id := range prune {
+		if id != "" && id != externalID {
+			pruneSet[id] = struct{}{}
+		}
+	}
 	u := f.users[mxid]
-	u.ExternalIDs = append(u.ExternalIDs, synapseadmin.ExternalID{AuthProvider: provider, ExternalID: externalID})
+	kept := make([]synapseadmin.ExternalID, 0, len(u.ExternalIDs)+1)
+	for _, ext := range u.ExternalIDs {
+		if ext.AuthProvider == provider {
+			if _, drop := pruneSet[ext.ExternalID]; drop {
+				continue
+			}
+		}
+		kept = append(kept, ext)
+	}
+	kept = append(kept, synapseadmin.ExternalID{AuthProvider: provider, ExternalID: externalID})
+	u.ExternalIDs = kept
 	f.users[mxid] = u
 	return nil
 }
@@ -779,5 +799,59 @@ func TestDodoClientListSubscriptionPaymentsHandlesNullRefundStatus(t *testing.T)
 	}
 	if len(items) != 1 || items[0].TotalAmount != 2500 || items[0].RefundStatus != "" {
 		t.Fatalf("unexpected payments: %+v", items)
+	}
+}
+
+func TestPaymentListNotFoundAndMissingMASUserStayRetryable(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	alice := "@alice:stage.telecrypt.io"
+	bob := "@bob:stage.telecrypt.io"
+	syn := &fakeSynapse{
+		users: map[string]synapseadmin.User{
+			alice: {MXID: alice, UserType: team.UserTypeMax, ExternalIDs: []synapseadmin.ExternalID{{AuthProvider: team.DodoExternalProvider, ExternalID: "sub_alice"}}},
+			bob:   {MXID: bob, UserType: team.BillingLockedUserType, ExternalIDs: []synapseadmin.ExternalID{{AuthProvider: team.DodoExternalProvider, ExternalID: "sub_bob"}}},
+		},
+	}
+	dodo := &fakeDodo{
+		subs: map[string]DodoSubscription{
+			"sub_alice": {SubscriptionID: "sub_alice", ProductID: "pdt_max", Status: "active"},
+			"sub_bob":   {SubscriptionID: "sub_bob", ProductID: "pdt_team", Status: "active"},
+		},
+		payments: map[string]DodoPayment{
+			"pay_bob": paidPayment("pay_bob", "sub_bob", now),
+		},
+		failSubPayments: map[string]error{
+			"sub_alice": ErrDodoNotFound,
+		},
+	}
+	// Bob is intentionally absent from MAS to simulate an inconclusive 404 during unlock.
+	mas := &fakeMAS{users: map[string]masadmin.User{}}
+	cfg := testConfig()
+	srv, _ := NewServer(cfg, dodo, syn, mas)
+
+	// 404 from /payments during reconciliation must return 500 and preserve Alice's paid tier.
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_404_pay", map[string]any{
+		"type": "subscription.active",
+		"data": map[string]any{"subscription_id": "sub_alice"},
+	}))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on /payments 404, got %d", rec.Code)
+	}
+	if syn.users[alice].UserType != team.UserTypeMax {
+		t.Fatalf("Alice downgraded on /payments 404: got %q", syn.users[alice].UserType)
+	}
+
+	// Missing MAS user on unlock must return 500 and keep Bob's billing_locked marker intact.
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_404_mas", map[string]any{
+		"type": "subscription.active",
+		"data": map[string]any{"subscription_id": "sub_bob"},
+	}))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on missing MAS user during unlock, got %d", rec.Code)
+	}
+	if syn.users[bob].UserType != team.BillingLockedUserType {
+		t.Fatalf("Bob billing_locked cleared despite missing MAS user: got %q", syn.users[bob].UserType)
 	}
 }

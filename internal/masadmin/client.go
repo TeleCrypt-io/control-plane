@@ -26,7 +26,7 @@ var ErrUserNotFound = errors.New("masadmin: user not found")
 
 func appendResponseBodyCloseError(result *error, body io.ReadCloser) {
 	if closeErr := body.Close(); closeErr != nil {
-		*result = errors.Join(*result, httpx.WrapCause("masadmin response body close", closeErr))
+		*result = errors.Join(*result, fmt.Errorf("masadmin response body close: %w", closeErr))
 	}
 }
 
@@ -437,7 +437,10 @@ func (c *Client) get(ctx context.Context, path string, out any) (resultErr error
 }
 
 func masadminTransportError(prefix string, err error) error {
-	return httpx.WrapCause(prefix, err)
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
 }
 
 func responseError(operation string, resp *http.Response) error {

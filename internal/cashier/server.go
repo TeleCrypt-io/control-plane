@@ -39,7 +39,7 @@ type SynapseAPI interface {
 	SetUserType(ctx context.Context, mxid, userType string) error
 	ReadGlobalAccountData(ctx context.Context, mxid, dataType string) (map[string]any, error)
 	UserByExternalID(ctx context.Context, provider, externalID string) (string, bool, error)
-	BindExternalID(ctx context.Context, mxid, provider, externalID string) error
+	BindExternalID(ctx context.Context, mxid, provider, externalID string, prune ...string) error
 }
 
 type MASAPI interface {
@@ -251,12 +251,10 @@ func (s *Server) handleSubscriptionEvent(ctx context.Context, subscriptionID str
 
 // checkSubscriptionPayment inspects Dodo's authoritative succeeded payments for subscriptionID.
 // A subscription qualifies when its latest positive succeeded payment is not fully refunded
-// (goodwill partial refunds do not revoke the active plan).
+// (goodwill partial refunds do not revoke the active plan). Lookup errors (including HTTP 404)
+// are returned as errors so reconciliation never downgrades a paid account on an inconclusive read.
 func (s *Server) checkSubscriptionPayment(ctx context.Context, subscriptionID string) (qualifies bool, hasAnySucceeded bool, err error) {
 	payments, err := s.dodo.ListSubscriptionPayments(ctx, subscriptionID)
-	if errors.Is(err, ErrDodoNotFound) {
-		return false, false, nil
-	}
 	if err != nil {
 		return false, false, err
 	}
@@ -324,6 +322,9 @@ func (s *Server) bindFromCheckoutReference(ctx context.Context, sub DodoSubscrip
 	if user.Admin || user.Deactivated || user.Erased || user.Suspended {
 		return "", false, nil
 	}
+	const retainedEndedSubscriptions = 5
+	var pruneEnded []string
+	endedSeen := 0
 	if claimedRef != "" {
 		checkoutData, err := s.synapse.ReadGlobalAccountData(ctx, claimedMXID, team.CheckoutAccountDataType)
 		if errors.Is(err, synapseadmin.ErrUserNotFound) {
@@ -337,7 +338,8 @@ func (s *Server) bindFromCheckoutReference(ctx context.Context, sub DodoSubscrip
 			return "", false, nil
 		}
 		// Enforce single-use checkout references: reject if any already-bound subscription on this
-		// user carries the same checkout_ref.
+		// user carries the same checkout_ref, and prune excess ended historical bindings to keep
+		// webhook reconciliation O(1).
 		for i := len(user.ExternalIDs) - 1; i >= 0; i-- {
 			ext := user.ExternalIDs[i]
 			if ext.AuthProvider != team.DodoExternalProvider || ext.ExternalID == "" || ext.ExternalID == sub.SubscriptionID {
@@ -345,6 +347,10 @@ func (s *Server) bindFromCheckoutReference(ctx context.Context, sub DodoSubscrip
 			}
 			existingSub, err := s.dodo.GetSubscription(ctx, ext.ExternalID)
 			if errors.Is(err, ErrDodoNotFound) {
+				endedSeen++
+				if endedSeen > retainedEndedSubscriptions {
+					pruneEnded = append(pruneEnded, ext.ExternalID)
+				}
 				continue
 			}
 			if err != nil {
@@ -354,6 +360,12 @@ func (s *Server) bindFromCheckoutReference(ctx context.Context, sub DodoSubscrip
 			if existingRef != "" && subtle.ConstantTimeCompare([]byte(existingRef), []byte(claimedRef)) == 1 {
 				slog.Warn("rejecting reused checkout reference")
 				return "", false, nil
+			}
+			if isEndedStatus(existingSub.Status) {
+				endedSeen++
+				if endedSeen > retainedEndedSubscriptions {
+					pruneEnded = append(pruneEnded, ext.ExternalID)
+				}
 			}
 		}
 	} else {
@@ -373,7 +385,7 @@ func (s *Server) bindFromCheckoutReference(ctx context.Context, sub DodoSubscrip
 			return "", false, nil
 		}
 	}
-	if err := s.synapse.BindExternalID(ctx, claimedMXID, team.DodoExternalProvider, sub.SubscriptionID); err != nil {
+	if err := s.synapse.BindExternalID(ctx, claimedMXID, team.DodoExternalProvider, sub.SubscriptionID, pruneEnded...); err != nil {
 		if errors.Is(err, synapseadmin.ErrExternalIDConflict) || errors.Is(err, synapseadmin.ErrUserInactive) {
 			slog.Warn("refusing conflicting or inactive subscription binding")
 			return "", false, nil
@@ -490,13 +502,14 @@ func (s *Server) unlockMASUser(ctx context.Context, mxid string) error {
 		return nil
 	}
 	masUser, err := s.mas.GetUserByUsername(ctx, localpart)
-	if errors.Is(err, masadmin.ErrUserNotFound) {
-		return nil
-	}
 	if err != nil {
-		return err
+		// Never clear billing_locked on an inconclusive/missing MAS identity lookup.
+		return fmt.Errorf("cashier: lookup mas user for unlock %s: %w", mxid, err)
 	}
-	if masUser.LockedAt != nil && masUser.DeactivatedAt == nil {
+	if masUser.DeactivatedAt != nil {
+		return fmt.Errorf("cashier: mas user %s is deactivated; refusing billing unlock", mxid)
+	}
+	if masUser.LockedAt != nil {
 		return s.mas.UnlockUser(ctx, masUser.ID)
 	}
 	return nil

@@ -74,7 +74,7 @@ func NewLifecycleSweeper(mas MASClient, synapse SynapseClient, mailer Mailer, cf
 func (s *Sweeper) Sweep(ctx context.Context) error {
 	users, err := s.mas.ListUsers(ctx)
 	if err != nil {
-		return httpx.WrapCause("janitor: list users failed", err)
+		return fmt.Errorf("janitor: list users failed: %w", err)
 	}
 	var failures error
 	failures = errors.Join(failures, s.sweepLifecycle(ctx, users))
@@ -164,10 +164,12 @@ func (s *Sweeper) sweepLifecycle(ctx context.Context, users []masadmin.User) err
 	return failures
 }
 
-// reconcileUserLocked acquires the shared Cashier/Janitor lifecycle lock and re-reads current
-// MAS, Synapse, and mutual-team state before executing any lock, unlock, or destructive action.
+// reconcileUserLocked acquires the shared Cashier/Janitor lifecycle lock only for eligibility
+// re-reads and state transitions, releasing the lock before slow terminal media purging so
+// unrelated billing webhooks are never starved.
 func (s *Sweeper) reconcileUserLocked(ctx context.Context, username, mxid string, hasOrphanMedia bool) error {
-	return httpx.WithFileLock(ctx, s.cfg.LifecycleLockFile, func() error {
+	purgeMedia := false
+	err := httpx.WithFileLock(ctx, s.cfg.LifecycleLockFile, func() error {
 		user, err := s.mas.GetUserByUsername(ctx, username)
 		if errors.Is(err, masadmin.ErrUserNotFound) {
 			return nil
@@ -186,11 +188,7 @@ func (s *Sweeper) reconcileUserLocked(ctx context.Context, username, mxid string
 			return nil
 		}
 		if user.DeactivatedAt != nil || synUser.Deactivated {
-			if hasOrphanMedia {
-				if err := s.synapse.DeleteAllMedia(ctx, mxid); err != nil {
-					return fmt.Errorf("janitor: purge deactivated media %s: %w", mxid, err)
-				}
-			}
+			purgeMedia = hasOrphanMedia
 			return nil
 		}
 		if synUser.Erased || synUser.Suspended {
@@ -206,9 +204,10 @@ func (s *Sweeper) reconcileUserLocked(ctx context.Context, username, mxid string
 				return fmt.Errorf("janitor: check team %s: %w", mxid, err)
 			}
 			if inPaidTeam {
-				// Unlock MAS before clearing billing_locked so a transient MAS error stays retryable.
+				// Unlock MAS before clearing billing_locked; require confirmed unlock (never
+				// swallow 404) so an inconclusive lookup preserves the durable retry marker.
 				if user.LockedAt != nil {
-					if err := s.mas.UnlockUser(ctx, user.ID); err != nil && !errors.Is(err, masadmin.ErrUserNotFound) {
+					if err := s.mas.UnlockUser(ctx, user.ID); err != nil {
 						return fmt.Errorf("janitor: unlock %s: %w", mxid, err)
 					}
 				}
@@ -218,15 +217,13 @@ func (s *Sweeper) reconcileUserLocked(ctx context.Context, username, mxid string
 				return nil
 			}
 			if user.LockedAt != nil && !now.Before(user.LockedAt.Add(removalLockDelay)) {
-				// Deactivate MAS identity FIRST so permanent removal is irreversible and Cashier
-				// cannot restore an account after its media is wiped. Any transient Synapse media
-				// deletion error is retried automatically by the deactivated-media cleanup path.
-				if err := s.mas.DeactivateUser(ctx, user.ID); err != nil && !errors.Is(err, masadmin.ErrUserNotFound) {
+				// Require confirmed MAS deactivation FIRST so permanent removal is irreversible
+				// before any media deletion occurs. Never treat 404 from DeactivateUser as
+				// confirmed deactivation without terminal status.
+				if err := s.mas.DeactivateUser(ctx, user.ID); err != nil {
 					return fmt.Errorf("janitor: deactivate %s: %w", mxid, err)
 				}
-				if err := s.synapse.DeleteAllMedia(ctx, mxid); err != nil {
-					return fmt.Errorf("janitor: delete media %s: %w", mxid, err)
-				}
+				purgeMedia = true
 				return nil
 			}
 			// Retry an interrupted MAS lock when billing_locked was set in Synapse but LockedAt is nil.
@@ -257,10 +254,19 @@ func (s *Sweeper) reconcileUserLocked(ctx context.Context, username, mxid string
 		}
 		return nil
 	})
+	if err != nil || !purgeMedia {
+		return err
+	}
+	// Identity is irreversibly deactivated; purge media outside the global webhook lock.
+	if err := s.synapse.DeleteAllMedia(ctx, mxid); err != nil {
+		return fmt.Errorf("janitor: delete media %s: %w", mxid, err)
+	}
+	return nil
 }
 
 func (s *Sweeper) purgeDeactivatedMediaLocked(ctx context.Context, mxid string) error {
-	return httpx.WithFileLock(ctx, s.cfg.LifecycleLockFile, func() error {
+	confirmedDeactivated := false
+	err := httpx.WithFileLock(ctx, s.cfg.LifecycleLockFile, func() error {
 		synUser, err := s.synapse.ReadUser(ctx, mxid)
 		if errors.Is(err, synapseadmin.ErrUserNotFound) {
 			return nil
@@ -268,14 +274,16 @@ func (s *Sweeper) purgeDeactivatedMediaLocked(ctx context.Context, mxid string) 
 		if err != nil {
 			return fmt.Errorf("janitor: reread synapse user %s: %w", mxid, err)
 		}
-		if !synUser.Deactivated || synUser.Admin {
-			return nil
-		}
-		if err := s.synapse.DeleteAllMedia(ctx, mxid); err != nil {
-			return fmt.Errorf("janitor: purge deactivated media %s: %w", mxid, err)
-		}
+		confirmedDeactivated = synUser.Deactivated && !synUser.Admin
 		return nil
 	})
+	if err != nil || !confirmedDeactivated {
+		return err
+	}
+	if err := s.synapse.DeleteAllMedia(ctx, mxid); err != nil {
+		return fmt.Errorf("janitor: purge deactivated media %s: %w", mxid, err)
+	}
+	return nil
 }
 
 func (s *Sweeper) isMutualPaidTeamMember(ctx context.Context, memberMXID string) (bool, error) {
@@ -294,11 +302,25 @@ func (s *Sweeper) isMutualPaidTeamMember(ctx context.Context, memberMXID string)
 	if err != nil {
 		return false, err
 	}
-	if owner.Deactivated || owner.Erased {
+	if owner.Deactivated || owner.Erased || owner.Suspended {
 		return false, nil
 	}
 	tier, paid := team.PaidTier(owner.UserType)
 	if !paid {
+		return false, nil
+	}
+	ownerLocalpart, ok := team.ParseLocalMXID(ownerMXID, s.cfg.ServerName)
+	if !ok {
+		return false, nil
+	}
+	masOwner, err := s.mas.GetUserByUsername(ctx, ownerLocalpart)
+	if errors.Is(err, masadmin.ErrUserNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if masOwner.LockedAt != nil || masOwner.DeactivatedAt != nil {
 		return false, nil
 	}
 	ownerData, err := s.synapse.ReadGlobalAccountData(ctx, ownerMXID, team.AccountDataType)
@@ -326,6 +348,10 @@ func (s *Sweeper) sweepDigest(ctx context.Context, users []masadmin.User) error 
 	now := s.now()
 	var candidates []masadmin.User
 	for _, user := range users {
+		mxid := s.mxid(user.Username)
+		if mxid == "" || slices.Contains(s.cfg.ProtectedMXIDs, mxid) {
+			continue
+		}
 		if !user.CreatedAt.Before(now.Add(-24*time.Hour)) && !user.CreatedAt.After(now) {
 			candidates = append(candidates, user)
 		}
@@ -340,7 +366,7 @@ func (s *Sweeper) sweepDigest(ctx context.Context, users []masadmin.User) error 
 		fmt.Fprintf(&body, "%s  created %s\r\n", s.mxid(user.Username), user.CreatedAt.Format(time.RFC3339))
 	}
 	if err := s.mailer.Send(ctx, s.cfg.OperatorEmail, fmt.Sprintf("TeleCrypt.io: %d new sign-up(s)", len(candidates)), body.String()); err != nil {
-		return httpx.WrapCause("notification delivery failed", err)
+		return fmt.Errorf("notification delivery failed: %w", err)
 	}
 	return nil
 }

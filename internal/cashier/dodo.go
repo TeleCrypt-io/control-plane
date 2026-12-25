@@ -118,7 +118,7 @@ func (c *DodoClient) get(ctx context.Context, path string, out any) (resultErr e
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return httpx.WrapCause("dodo GET", err)
+		return fmt.Errorf("dodo GET: %w", err)
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		body, readErr, closeErr := httpx.ReadAndClose(resp.Body)
@@ -130,7 +130,7 @@ func (c *DodoClient) get(ctx context.Context, path string, out any) (resultErr e
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
-			resultErr = errors.Join(resultErr, httpx.WrapCause("dodo close body", closeErr))
+			resultErr = errors.Join(resultErr, fmt.Errorf("dodo close body: %w", closeErr))
 		}
 	}()
 	return httpx.Decode(resp.Body, out)

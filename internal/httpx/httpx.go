@@ -55,29 +55,6 @@ func DrainAndClose(body io.ReadCloser) (readErr, closeErr error) {
 	return readErr, closeErr
 }
 
-// WrapCause adds operation context while preserving errors.Is and errors.As unwrapping.
-func WrapCause(label string, cause error) error {
-	if cause == nil {
-		return nil
-	}
-	return &causeError{label: label, cause: cause}
-}
-
-type causeError struct {
-	label string
-	cause error
-}
-
-func (e *causeError) Error() string {
-	detail := e.cause.Error()
-	if detail == "" {
-		return e.label
-	}
-	return e.label + ": " + detail
-}
-
-func (e *causeError) Unwrap() error { return e.cause }
-
 // ResponseError holds bounded response details; Error never emits raw upstream payloads.
 type ResponseError struct {
 	Operation  string

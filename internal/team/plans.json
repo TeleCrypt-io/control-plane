@@ -1,0 +1,34 @@
+[
+  {
+    "key": "team",
+    "name": "Team",
+    "priceLabel": "€25 / month",
+    "storageLabel": "5 GB shared",
+    "storageBytes": 5000000000,
+    "seatLimit": 3
+  },
+  {
+    "key": "business",
+    "name": "Business",
+    "priceLabel": "€59 / month",
+    "storageLabel": "25 GB shared",
+    "storageBytes": 25000000000,
+    "seatLimit": 10
+  },
+  {
+    "key": "business_plus",
+    "name": "Business+",
+    "priceLabel": "€99 / month",
+    "storageLabel": "100 GB shared",
+    "storageBytes": 100000000000,
+    "seatLimit": 25
+  },
+  {
+    "key": "max",
+    "name": "Max",
+    "priceLabel": "€299 / month",
+    "storageLabel": "1 TB shared",
+    "storageBytes": 1000000000000,
+    "seatLimit": 100
+  }
+]

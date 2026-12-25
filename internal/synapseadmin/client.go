@@ -149,9 +149,9 @@ func (c *Client) UserByExternalID(ctx context.Context, provider, externalID stri
 	return payload.UserID, true, nil
 }
 
-// BindExternalID permanently attaches (provider, externalID) to an active user while preserving
-// all existing external_ids entries (including authentication provider mappings).
-func (c *Client) BindExternalID(ctx context.Context, mxid, provider, externalID string) error {
+// BindExternalID attaches (provider, externalID) to an active user while preserving
+// all non-matching external_ids and optionally pruning obsolete IDs for the same provider.
+func (c *Client) BindExternalID(ctx context.Context, mxid, provider, externalID string, prune ...string) error {
 	user, err := c.ReadUser(ctx, mxid)
 	if err != nil {
 		return err
@@ -159,14 +159,32 @@ func (c *Client) BindExternalID(ctx context.Context, mxid, provider, externalID 
 	if user.Deactivated || user.Erased {
 		return ErrUserInactive
 	}
-	for _, existing := range user.ExternalIDs {
-		if existing.AuthProvider == provider && existing.ExternalID == externalID {
-			return nil
+	pruneSet := make(map[string]struct{}, len(prune))
+	for _, id := range prune {
+		if id != "" && id != externalID {
+			pruneSet[id] = struct{}{}
 		}
 	}
+	alreadyBound := false
+	prunedAny := false
 	updated := make([]ExternalID, 0, len(user.ExternalIDs)+1)
-	updated = append(updated, user.ExternalIDs...)
-	updated = append(updated, ExternalID{AuthProvider: provider, ExternalID: externalID})
+	for _, existing := range user.ExternalIDs {
+		if existing.AuthProvider == provider {
+			if existing.ExternalID == externalID {
+				alreadyBound = true
+			} else if _, drop := pruneSet[existing.ExternalID]; drop {
+				prunedAny = true
+				continue
+			}
+		}
+		updated = append(updated, existing)
+	}
+	if alreadyBound && !prunedAny {
+		return nil
+	}
+	if !alreadyBound {
+		updated = append(updated, ExternalID{AuthProvider: provider, ExternalID: externalID})
+	}
 	return c.doJSON(ctx, http.MethodPut, "/_synapse/admin/v2/users/"+url.PathEscape(mxid), map[string]any{
 		"external_ids": updated,
 	}, nil)
@@ -287,7 +305,7 @@ func (c *Client) doJSONWithClient(ctx context.Context, client *http.Client, meth
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return httpx.WrapCause("synapseadmin "+method, err)
+		return fmt.Errorf("synapseadmin %s: %w", method, err)
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		body, readErr, closeErr := httpx.ReadAndClose(resp.Body)
@@ -307,7 +325,7 @@ func (c *Client) doJSONWithClient(ctx context.Context, client *http.Client, meth
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
-			resultErr = errors.Join(resultErr, httpx.WrapCause("synapseadmin close body", closeErr))
+			resultErr = errors.Join(resultErr, fmt.Errorf("synapseadmin close body: %w", closeErr))
 		}
 	}()
 	return httpx.DecodeLimit(resp.Body, respOut, maxBytes)

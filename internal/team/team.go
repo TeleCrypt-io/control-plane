@@ -2,9 +2,14 @@
 package team
 
 import (
+	_ "embed"
+	"encoding/json"
 	"slices"
 	"strings"
 )
+
+//go:embed plans.json
+var plansCatalogJSON []byte
 
 const (
 	// AccountDataType stores mutual-consent team membership in Matrix global account_data.
@@ -30,17 +35,25 @@ const (
 	UserTypeMax          = "max"
 )
 
-// Tier describes one fixed plan's seat limit.
+// Tier describes one fixed plan's seat limit and shared storage allowance.
 type Tier struct {
-	UserType  string
-	SeatLimit int
+	UserType     string `json:"key"`
+	SeatLimit    int    `json:"seatLimit"`
+	StorageBytes int64  `json:"storageBytes"`
 }
 
-var paidTiers = map[string]Tier{
-	UserTypeTeam:         {UserType: UserTypeTeam, SeatLimit: 3},
-	UserTypeBusiness:     {UserType: UserTypeBusiness, SeatLimit: 10},
-	UserTypeBusinessPlus: {UserType: UserTypeBusinessPlus, SeatLimit: 25},
-	UserTypeMax:          {UserType: UserTypeMax, SeatLimit: 100},
+var paidTiers = loadPaidTiers()
+
+func loadPaidTiers() map[string]Tier {
+	var list []Tier
+	if err := json.Unmarshal(plansCatalogJSON, &list); err != nil {
+		panic("team: invalid embedded plans.json: " + err.Error())
+	}
+	out := make(map[string]Tier, len(list))
+	for _, t := range list {
+		out[t.UserType] = t
+	}
+	return out
 }
 
 // PaidTier returns the tier definition when userType is an active paid tier.

@@ -653,3 +653,43 @@ func TestGetUserByUsernameLockAndUnlock(t *testing.T) {
 		t.Fatalf("UnlockUser err=%v locked=%v", err, locked)
 	}
 }
+
+func TestListUserEmailsPaginatesAndValidates(t *testing.T) {
+	const ulid = "01J00000000000000000000098"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/oauth2/token":
+			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":300}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/admin/v1/user-emails":
+			if r.URL.Query().Get("filter[user]") != ulid {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			after := r.URL.Query().Get("page[after]")
+			if after == "" {
+				_, _ = w.Write([]byte(`{"data":[{"id":"01J00000000000000000000101","attributes":{"email":"first@example.com"}}],"meta":{"count":2},"links":{"next":"/api/admin/v1/user-emails?page[after]=01J00000000000000000000101"}}`))
+				return
+			}
+			if after == "01J00000000000000000000101" {
+				_, _ = w.Write([]byte(`{"data":[{"id":"01J00000000000000000000102","attributes":{"email":"second@example.com"}}],"meta":{"count":2},"links":{}}`))
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "01J00000000000000000000000", "secret")
+	emails, err := c.ListUserEmails(context.Background(), ulid)
+	if err != nil {
+		t.Fatalf("ListUserEmails: %v", err)
+	}
+	if len(emails) != 2 || emails[0] != "first@example.com" || emails[1] != "second@example.com" {
+		t.Fatalf("emails = %v, want [first@example.com second@example.com]", emails)
+	}
+	if _, err := c.ListUserEmails(context.Background(), "bad-id"); err == nil {
+		t.Fatal("expected invalid ULID error")
+	}
+}

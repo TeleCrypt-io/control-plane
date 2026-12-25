@@ -1,3 +1,5 @@
+import plansCatalog from "../../internal/team/plans.json";
+
 export interface PlanTierDef {
   key: "team" | "business" | "business_plus" | "max";
   name: string;
@@ -6,6 +8,13 @@ export interface PlanTierDef {
   seatLimit: number;
   productId: string;
 }
+
+const PRODUCT_ID_ENV: Record<PlanTierDef["key"], string> = {
+  team: "VITE_DODO_PRODUCT_ID_TEAM",
+  business: "VITE_DODO_PRODUCT_ID_BUSINESS",
+  business_plus: "VITE_DODO_PRODUCT_ID_BUSINESS_PLUS",
+  max: "VITE_DODO_PRODUCT_ID_MAX",
+};
 
 export interface RuntimeConfig {
   serverName: string;
@@ -48,40 +57,17 @@ export function loadConfig(env: Record<string, string | undefined> = import.meta
     }
   }
 
-  const tiers: PlanTierDef[] = [
-    {
-      key: "team",
-      name: "Team",
-      priceLabel: "€25 / month",
-      storageLabel: "5 GB shared",
-      seatLimit: 3,
-      productId: (env.VITE_DODO_PRODUCT_ID_TEAM ?? "").trim(),
-    },
-    {
-      key: "business",
-      name: "Business",
-      priceLabel: "€59 / month",
-      storageLabel: "25 GB shared",
-      seatLimit: 10,
-      productId: (env.VITE_DODO_PRODUCT_ID_BUSINESS ?? "").trim(),
-    },
-    {
-      key: "business_plus",
-      name: "Business+",
-      priceLabel: "€99 / month",
-      storageLabel: "100 GB shared",
-      seatLimit: 25,
-      productId: (env.VITE_DODO_PRODUCT_ID_BUSINESS_PLUS ?? "").trim(),
-    },
-    {
-      key: "max",
-      name: "Max",
-      priceLabel: "€299 / month",
-      storageLabel: "1 TB shared",
-      seatLimit: 100,
-      productId: (env.VITE_DODO_PRODUCT_ID_MAX ?? "").trim(),
-    },
-  ];
+  const tiers: PlanTierDef[] = plansCatalog.map((entry) => {
+    const key = entry.key as PlanTierDef["key"];
+    return {
+      key,
+      name: entry.name,
+      priceLabel: entry.priceLabel,
+      storageLabel: entry.storageLabel,
+      seatLimit: entry.seatLimit,
+      productId: (env[PRODUCT_ID_ENV[key]] ?? "").trim(),
+    };
+  });
   const seenProducts = new Set<string>();
   for (const tier of tiers) {
     if (!tier.productId) continue;
