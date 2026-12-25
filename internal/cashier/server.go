@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	checkoutRefMaxAge    = 24 * time.Hour
+	checkoutRefMaxAge    = 48 * time.Hour
 	checkoutRefMaxFuture = 5 * time.Minute
 	maxWebhookBodyBytes  = 1 << 20
 )
@@ -44,6 +44,7 @@ type SynapseAPI interface {
 
 type MASAPI interface {
 	GetUserByUsername(ctx context.Context, username string) (masadmin.User, error)
+	ListUserEmails(ctx context.Context, userID string) ([]string, error)
 	UnlockUser(ctx context.Context, userID string) error
 }
 
@@ -123,18 +124,27 @@ func (s *Server) handleDodoWebhook(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, errMalformedEvent) {
-			slog.Warn("dodo webhook rejected", "event_type", env.Type, "error", err.Error())
+			slog.Warn("dodo webhook rejected", "webhook_id", webhookID, "event_type", env.Type, "error", err.Error())
 			http.Error(w, "invalid webhook", http.StatusBadRequest)
 			return
 		}
-		slog.Error("dodo webhook processing failed", "event_type", env.Type, "error", err.Error())
+		if errors.Is(err, errRetryableEvent) {
+			slog.Info("dodo webhook deferred for retry", "webhook_id", webhookID, "event_type", env.Type, "error", err.Error())
+			http.Error(w, "retry later", http.StatusServiceUnavailable)
+			return
+		}
+		slog.Error("dodo webhook processing failed", "webhook_id", webhookID, "event_type", env.Type, "error", err.Error())
 		http.Error(w, "processing failed", http.StatusInternalServerError)
 		return
 	}
+	slog.Info("dodo webhook processed", "webhook_id", webhookID, "event_type", env.Type)
 	w.WriteHeader(http.StatusOK)
 }
 
-var errMalformedEvent = errors.New("malformed provider event")
+var (
+	errMalformedEvent = errors.New("malformed provider event")
+	errRetryableEvent = errors.New("retryable provider event")
+)
 
 func (s *Server) processEvent(ctx context.Context, eventType string, data webhookData) error {
 	switch {
@@ -185,7 +195,9 @@ func (s *Server) handleRefund(ctx context.Context, data webhookData) error {
 	if err != nil || !found {
 		return err
 	}
-	return s.reconcileOwnerEntitlement(ctx, owner, subID, nil, "")
+	// Use the same authoritative entitlement reconciliation across all webhook types so an
+	// older payment refund never overrides a newer valid renewal or flips on subsequent events.
+	return s.reconcileOwnerEntitlement(ctx, owner, nil, "")
 }
 
 func (s *Server) handleSubscriptionEvent(ctx context.Context, subscriptionID string) error {
@@ -205,11 +217,16 @@ func (s *Server) handleSubscriptionEvent(ctx context.Context, subscriptionID str
 		if sub.Status != "active" {
 			return nil
 		}
-		qualifies, err := s.hasQualifyingPayment(ctx, subscriptionID)
+		qualifies, hasAnySucceeded, err := s.checkSubscriptionPayment(ctx, subscriptionID)
 		if err != nil {
 			return err
 		}
 		if !qualifies {
+			if !hasAnySucceeded {
+				// Provider can deliver subscription.active slightly before its payment settles;
+				// return 503 so Dodo retries cleanly instead of silently dropping a paid checkout.
+				return fmt.Errorf("%w: awaiting settled positive payment", errRetryableEvent)
+			}
 			slog.Info("ignoring unbound subscription without qualifying positive payment")
 			return nil
 		}
@@ -224,44 +241,61 @@ func (s *Server) handleSubscriptionEvent(ctx context.Context, subscriptionID str
 		if _, ok := s.tierForProduct(sub.ProductID); !ok {
 			return fmt.Errorf("%w: unconfigured product_id", errMalformedEvent)
 		}
-		return s.reconcileOwnerEntitlement(ctx, owner, "", &sub, verifiedPaidSubID)
+		return s.reconcileOwnerEntitlement(ctx, owner, &sub, verifiedPaidSubID)
 	}
 	if isEndedStatus(sub.Status) {
-		return s.reconcileOwnerEntitlement(ctx, owner, "", &sub, "")
+		return s.reconcileOwnerEntitlement(ctx, owner, &sub, "")
 	}
 	return nil
 }
 
-// hasQualifyingPayment checks Dodo's authoritative succeeded payments for subscriptionID.
-// A subscription qualifies only when it has a succeeded payment with TotalAmount > 0 whose
-// latest such payment is unrefunded (RefundStatus == ""), ensuring zero-amount checkouts never
-// grant entitlement and refunds stay durably enforced across subsequent webhooks.
-func (s *Server) hasQualifyingPayment(ctx context.Context, subscriptionID string) (bool, error) {
+// checkSubscriptionPayment inspects Dodo's authoritative succeeded payments for subscriptionID.
+// A subscription qualifies when its latest positive succeeded payment is not fully refunded
+// (goodwill partial refunds do not revoke the active plan).
+func (s *Server) checkSubscriptionPayment(ctx context.Context, subscriptionID string) (qualifies bool, hasAnySucceeded bool, err error) {
 	payments, err := s.dodo.ListSubscriptionPayments(ctx, subscriptionID)
 	if errors.Is(err, ErrDodoNotFound) {
-		return false, nil
+		return false, false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	var latest DodoPayment
-	found := false
+	foundPositive := false
 	for _, p := range payments {
-		if p.Status != "succeeded" || p.TotalAmount <= 0 {
+		if p.Status != "succeeded" {
 			continue
 		}
 		if p.SubscriptionID != "" && p.SubscriptionID != subscriptionID {
 			continue
 		}
-		if !found || !p.CreatedAt.Before(latest.CreatedAt) {
+		hasAnySucceeded = true
+		if p.TotalAmount <= 0 {
+			continue
+		}
+		if !foundPositive || !p.CreatedAt.Before(latest.CreatedAt) {
 			latest = p
-			found = true
+			foundPositive = true
 		}
 	}
-	if !found {
-		return false, nil
+	if !foundPositive {
+		return false, hasAnySucceeded, nil
 	}
-	return strings.TrimSpace(latest.RefundStatus) == "", nil
+	return !isFullRefund(latest.RefundStatus), true, nil
+}
+
+func (s *Server) hasQualifyingPayment(ctx context.Context, subscriptionID string) (bool, error) {
+	qualifies, _, err := s.checkSubscriptionPayment(ctx, subscriptionID)
+	return qualifies, err
+}
+
+func isFullRefund(refundStatus string) bool {
+	switch strings.ToLower(strings.TrimSpace(refundStatus)) {
+	case "", "none", "partial":
+		return false
+	default:
+		return true
+	}
 }
 
 func (s *Server) bindFromCheckoutReference(ctx context.Context, sub DodoSubscription) (string, bool, error) {
@@ -271,8 +305,9 @@ func (s *Server) bindFromCheckoutReference(ctx context.Context, sub DodoSubscrip
 	}
 	claimedMXID := metadataString(sub.Metadata, "user")
 	claimedRef := metadataString(sub.Metadata, "checkout_ref")
-	if _, ok := team.ParseLocalMXID(claimedMXID, s.cfg.ServerName); !ok || claimedRef == "" {
-		slog.Info("ignoring unbound subscription without valid checkout metadata")
+	localpart, ok := team.ParseLocalMXID(claimedMXID, s.cfg.ServerName)
+	if !ok {
+		slog.Info("ignoring unbound subscription without valid local Matrix user metadata")
 		return "", false, nil
 	}
 	if s.isProtected(claimedMXID) {
@@ -286,37 +321,55 @@ func (s *Server) bindFromCheckoutReference(ctx context.Context, sub DodoSubscrip
 	if err != nil {
 		return "", false, err
 	}
-	if user.Admin || user.Deactivated || user.Erased {
+	if user.Admin || user.Deactivated || user.Erased || user.Suspended {
 		return "", false, nil
 	}
-	checkoutData, err := s.synapse.ReadGlobalAccountData(ctx, claimedMXID, team.CheckoutAccountDataType)
-	if errors.Is(err, synapseadmin.ErrUserNotFound) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, err
-	}
-	if !s.checkoutMatches(checkoutData, claimedRef, sub.ProductID) {
-		slog.Warn("ignoring subscription whose checkout reference did not match Matrix account data")
-		return "", false, nil
-	}
-	// Enforce single-use checkout references: reject if any already-bound subscription on this
-	// user carries the same checkout_ref.
-	for i := len(user.ExternalIDs) - 1; i >= 0; i-- {
-		ext := user.ExternalIDs[i]
-		if ext.AuthProvider != team.DodoExternalProvider || ext.ExternalID == "" || ext.ExternalID == sub.SubscriptionID {
-			continue
-		}
-		existingSub, err := s.dodo.GetSubscription(ctx, ext.ExternalID)
-		if errors.Is(err, ErrDodoNotFound) {
-			continue
+	if claimedRef != "" {
+		checkoutData, err := s.synapse.ReadGlobalAccountData(ctx, claimedMXID, team.CheckoutAccountDataType)
+		if errors.Is(err, synapseadmin.ErrUserNotFound) {
+			return "", false, nil
 		}
 		if err != nil {
 			return "", false, err
 		}
-		existingRef := metadataString(existingSub.Metadata, "checkout_ref")
-		if existingRef != "" && subtle.ConstantTimeCompare([]byte(existingRef), []byte(claimedRef)) == 1 {
-			slog.Warn("rejecting reused checkout reference")
+		if !s.checkoutMatches(checkoutData, claimedRef, sub.ProductID) {
+			slog.Warn("ignoring subscription whose checkout reference did not match Matrix account data")
+			return "", false, nil
+		}
+		// Enforce single-use checkout references: reject if any already-bound subscription on this
+		// user carries the same checkout_ref.
+		for i := len(user.ExternalIDs) - 1; i >= 0; i-- {
+			ext := user.ExternalIDs[i]
+			if ext.AuthProvider != team.DodoExternalProvider || ext.ExternalID == "" || ext.ExternalID == sub.SubscriptionID {
+				continue
+			}
+			existingSub, err := s.dodo.GetSubscription(ctx, ext.ExternalID)
+			if errors.Is(err, ErrDodoNotFound) {
+				continue
+			}
+			if err != nil {
+				return "", false, err
+			}
+			existingRef := metadataString(existingSub.Metadata, "checkout_ref")
+			if existingRef != "" && subtle.ConstantTimeCompare([]byte(existingRef), []byte(claimedRef)) == 1 {
+				slog.Warn("rejecting reused checkout reference")
+				return "", false, nil
+			}
+		}
+	} else {
+		// Signed-out self-service unlock path: permitted ONLY for billing-locked accounts
+		// (never active or operator-suspended accounts) when the Dodo customer email matches
+		// a verified email address on that user's MAS profile.
+		if user.UserType != team.BillingLockedUserType {
+			slog.Info("ignoring unbound subscription without checkout_ref for non-billing-locked account")
+			return "", false, nil
+		}
+		matched, err := s.matchesVerifiedBillingLockedEmail(ctx, localpart, sub.Customer.Email)
+		if err != nil {
+			return "", false, err
+		}
+		if !matched {
+			slog.Warn("ignoring unsigned unlock subscription whose email did not match verified MAS email")
 			return "", false, nil
 		}
 	}
@@ -330,19 +383,62 @@ func (s *Server) bindFromCheckoutReference(ctx context.Context, sub DodoSubscrip
 	return claimedMXID, true, nil
 }
 
+func (s *Server) matchesVerifiedBillingLockedEmail(ctx context.Context, localpart, dodoEmail string) (bool, error) {
+	want := strings.ToLower(strings.TrimSpace(dodoEmail))
+	if want == "" {
+		return false, nil
+	}
+	masUser, err := s.mas.GetUserByUsername(ctx, localpart)
+	if errors.Is(err, masadmin.ErrUserNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if masUser.LockedAt == nil || masUser.DeactivatedAt != nil {
+		return false, nil
+	}
+	emails, err := s.mas.ListUserEmails(ctx, masUser.ID)
+	if err != nil {
+		return false, err
+	}
+	for _, verified := range emails {
+		if strings.EqualFold(strings.TrimSpace(verified), want) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (s *Server) checkoutMatches(accountData map[string]any, claimedRef, productID string) bool {
 	if accountData == nil {
 		return false
 	}
-	storedRef, ok := accountData["ref"].(string)
+	if s.checkoutEntryMatches(accountData, claimedRef, productID) {
+		return true
+	}
+	rawRefs, ok := accountData["refs"].([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range rawRefs {
+		if entry, ok := item.(map[string]any); ok && s.checkoutEntryMatches(entry, claimedRef, productID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) checkoutEntryMatches(entry map[string]any, claimedRef, productID string) bool {
+	storedRef, ok := entry["ref"].(string)
 	if !ok || len(storedRef) < 16 || subtle.ConstantTimeCompare([]byte(storedRef), []byte(claimedRef)) != 1 {
 		return false
 	}
-	storedProduct, ok := accountData["product_id"].(string)
+	storedProduct, ok := entry["product_id"].(string)
 	if !ok || storedProduct != productID {
 		return false
 	}
-	createdRaw, ok := accountData["created_at"].(string)
+	createdRaw, ok := entry["created_at"].(string)
 	if !ok {
 		return false
 	}
@@ -368,10 +464,11 @@ func (s *Server) applyPaidTier(ctx context.Context, mxid, tier string) error {
 	if err != nil {
 		return err
 	}
-	if user.Admin || user.Deactivated || user.Erased {
+	if user.Admin || user.Deactivated || user.Erased || user.Suspended {
 		return nil
 	}
-	// Instant recovery ONLY for TeleCrypt billing locks; never unlock deliberate operator MAS locks.
+	// Instant recovery ONLY for TeleCrypt billing locks; never unlock deliberate operator locks
+	// (accounts with Synapse suspended=true or without billing_locked).
 	// Unlock MAS before updating Synapse user_type so a transient MAS error stays retryable.
 	if user.UserType == team.BillingLockedUserType {
 		if err := s.unlockMASUser(ctx, mxid); err != nil {
@@ -428,7 +525,7 @@ func (s *Server) unlockBillingLockedTeamMembers(ctx context.Context, ownerMXID, 
 		if err != nil {
 			return err
 		}
-		if memberUser.Admin || memberUser.Deactivated || memberUser.Erased || memberUser.UserType != team.BillingLockedUserType {
+		if memberUser.Admin || memberUser.Deactivated || memberUser.Erased || memberUser.Suspended || memberUser.UserType != team.BillingLockedUserType {
 			continue
 		}
 		memberData, err := s.synapse.ReadGlobalAccountData(ctx, memberMXID, team.AccountDataType)
@@ -455,10 +552,10 @@ func (s *Server) unlockBillingLockedTeamMembers(ctx context.Context, ownerMXID, 
 	return nil
 }
 
-// reconcileOwnerEntitlement checks bound Dodo subscriptions on owner (newest first, excluding
-// refundedSubID when triggered by refund.succeeded), requiring each qualifying active subscription
-// to have an unrefunded positive succeeded payment in Dodo.
-func (s *Server) reconcileOwnerEntitlement(ctx context.Context, mxid, refundedSubID string, known *DodoSubscription, verifiedPaidSubID string) error {
+// reconcileOwnerEntitlement checks bound Dodo subscriptions on owner (newest first), requiring
+// each qualifying active subscription to have a latest positive succeeded payment that is not
+// fully refunded.
+func (s *Server) reconcileOwnerEntitlement(ctx context.Context, mxid string, known *DodoSubscription, verifiedPaidSubID string) error {
 	if s.isProtected(mxid) {
 		return nil
 	}
@@ -469,7 +566,7 @@ func (s *Server) reconcileOwnerEntitlement(ctx context.Context, mxid, refundedSu
 	if err != nil {
 		return err
 	}
-	if user.Admin || user.Deactivated || user.Erased {
+	if user.Admin || user.Deactivated || user.Erased || user.Suspended {
 		return nil
 	}
 	bestTier := ""
@@ -477,7 +574,7 @@ func (s *Server) reconcileOwnerEntitlement(ctx context.Context, mxid, refundedSu
 	maxRank := tierRank(team.UserTypeMax)
 	for i := len(user.ExternalIDs) - 1; i >= 0; i-- {
 		ext := user.ExternalIDs[i]
-		if ext.AuthProvider != team.DodoExternalProvider || ext.ExternalID == "" || ext.ExternalID == refundedSubID {
+		if ext.AuthProvider != team.DodoExternalProvider || ext.ExternalID == "" {
 			continue
 		}
 		var sub DodoSubscription

@@ -125,6 +125,7 @@ func (f *fakeSynapse) BindExternalID(_ context.Context, mxid, provider, external
 
 type fakeMAS struct {
 	users      map[string]masadmin.User
+	emails     map[string][]string
 	unlocked   []string
 	failUnlock map[string]error
 }
@@ -135,6 +136,13 @@ func (f *fakeMAS) GetUserByUsername(_ context.Context, username string) (masadmi
 		return masadmin.User{}, masadmin.ErrUserNotFound
 	}
 	return u, nil
+}
+
+func (f *fakeMAS) ListUserEmails(_ context.Context, userID string) ([]string, error) {
+	if f.emails == nil {
+		return nil, nil
+	}
+	return f.emails[userID], nil
 }
 
 func (f *fakeMAS) UnlockUser(_ context.Context, userID string) error {
@@ -333,6 +341,142 @@ func TestCheckoutReferenceBindingSpoofRejectionAndLifecycle(t *testing.T) {
 	}))
 	if rec.Code != http.StatusOK || syn.users[alice].UserType != team.UserTypeBusiness {
 		t.Fatalf("newer positive payment did not restore tier: code=%d user=%+v", rec.Code, syn.users[alice])
+	}
+
+	// 8. A late refund webhook for older pay_1 MUST NOT revoke entitlement while newer pay_2 is valid.
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_old_refund", map[string]any{
+		"type": "refund.succeeded",
+		"data": map[string]any{"payment_id": "pay_1"},
+	}))
+	if rec.Code != http.StatusOK || syn.users[alice].UserType != team.UserTypeBusiness {
+		t.Fatalf("refund of older payment revoked newer renewal: code=%d user=%+v", rec.Code, syn.users[alice])
+	}
+
+	// 9. A goodwill partial refund on latest pay_2 MUST NOT revoke the whole paid plan.
+	p2 := dodo.payments["pay_2"]
+	p2.RefundStatus = "partial"
+	dodo.payments["pay_2"] = p2
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_partial_refund", map[string]any{
+		"type": "refund.succeeded",
+		"data": map[string]any{"payment_id": "pay_2"},
+	}))
+	if rec.Code != http.StatusOK || syn.users[alice].UserType != team.UserTypeBusiness {
+		t.Fatalf("partial refund wrongly revoked paid tier: code=%d user=%+v", rec.Code, syn.users[alice])
+	}
+}
+
+func TestVerifiedEmailUnlockMultiRefCheckoutRetryAndOperatorSuspension(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	lockedAt := now.Add(-72 * time.Hour)
+	locked := "@locked:stage.telecrypt.io"
+	suspended := "@suspended:stage.telecrypt.io"
+	active := "@active:stage.telecrypt.io"
+	syn := &fakeSynapse{
+		users: map[string]synapseadmin.User{
+			locked:    {MXID: locked, UserType: team.BillingLockedUserType},
+			suspended: {MXID: suspended, UserType: team.BillingLockedUserType, Suspended: true},
+			active:    {MXID: active, UserType: team.UserTypeFree},
+		},
+		accountData: map[string]map[string]map[string]any{
+			active: {
+				team.CheckoutAccountDataType: {
+					"ref":        "second-ref-0123456789abcdef01234567",
+					"product_id": "pdt_business",
+					"created_at": now.Add(-1 * time.Minute).Format(time.RFC3339),
+					"refs": []any{
+						map[string]any{
+							"ref":        "second-ref-0123456789abcdef01234567",
+							"product_id": "pdt_business",
+							"created_at": now.Add(-1 * time.Minute).Format(time.RFC3339),
+						},
+						map[string]any{
+							"ref":        "first-ref-0123456789abcdef012345678",
+							"product_id": "pdt_team",
+							"created_at": now.Add(-5 * time.Minute).Format(time.RFC3339),
+						},
+					},
+				},
+			},
+		},
+	}
+	mas := &fakeMAS{
+		users: map[string]masadmin.User{
+			"locked":    {ID: "01J00000000000000000000081", Username: "locked", CreatedAt: lockedAt.Add(-48 * time.Hour), LockedAt: &lockedAt},
+			"suspended": {ID: "01J00000000000000000000082", Username: "suspended", CreatedAt: lockedAt.Add(-48 * time.Hour), LockedAt: &lockedAt},
+			"active":    {ID: "01J00000000000000000000083", Username: "active", CreatedAt: lockedAt.Add(-48 * time.Hour)},
+		},
+		emails: map[string][]string{
+			"01J00000000000000000000081": {"locked@example.com"},
+			"01J00000000000000000000082": {"suspended@example.com"},
+			"01J00000000000000000000083": {"active@example.com"},
+		},
+	}
+	dodo := &fakeDodo{
+		subs: map[string]DodoSubscription{
+			"sub_wrong_email": {SubscriptionID: "sub_wrong_email", ProductID: "pdt_team", Status: "active", Customer: DodoCustomer{Email: "stranger@example.com"}, Metadata: map[string]any{"user": locked}},
+			"sub_suspended":   {SubscriptionID: "sub_suspended", ProductID: "pdt_team", Status: "active", Customer: DodoCustomer{Email: "suspended@example.com"}, Metadata: map[string]any{"user": suspended}},
+			"sub_active_noref": {SubscriptionID: "sub_active_noref", ProductID: "pdt_team", Status: "active", Customer: DodoCustomer{Email: "active@example.com"}, Metadata: map[string]any{"user": active}},
+			"sub_unlock_ok":   {SubscriptionID: "sub_unlock_ok", ProductID: "pdt_team", Status: "active", Customer: DodoCustomer{Email: "LOCKED@EXAMPLE.COM"}, Metadata: map[string]any{"user": locked}},
+			"sub_first_ref":   {SubscriptionID: "sub_first_ref", ProductID: "pdt_team", Status: "active", Metadata: map[string]any{"user": active, "checkout_ref": "first-ref-0123456789abcdef012345678"}},
+			"sub_unsettled":   {SubscriptionID: "sub_unsettled", ProductID: "pdt_team", Status: "active", Metadata: map[string]any{"user": active, "checkout_ref": "second-ref-0123456789abcdef01234567"}},
+		},
+		payments: map[string]DodoPayment{
+			"pay_w": paidPayment("pay_w", "sub_wrong_email", now),
+			"pay_s": paidPayment("pay_s", "sub_suspended", now),
+			"pay_a": paidPayment("pay_a", "sub_active_noref", now),
+			"pay_u": paidPayment("pay_u", "sub_unlock_ok", now),
+			"pay_f": paidPayment("pay_f", "sub_first_ref", now),
+		},
+	}
+	cfg := testConfig()
+	srv, _ := NewServer(cfg, dodo, syn, mas)
+	srv.now = func() time.Time { return now }
+
+	// Wrong email, operator-suspended, and active-without-ref must all be rejected.
+	for _, subID := range []string{"sub_wrong_email", "sub_suspended", "sub_active_noref"} {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_"+subID, map[string]any{
+			"type": "subscription.active",
+			"data": map[string]any{"subscription_id": subID},
+		}))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s returned HTTP %d", subID, rec.Code)
+		}
+	}
+	if len(mas.unlocked) != 0 || syn.users[locked].UserType != team.BillingLockedUserType || syn.users[suspended].UserType != team.BillingLockedUserType || syn.users[active].UserType != team.UserTypeFree {
+		t.Fatalf("unexpected mutation on rejected unlock cases: unlocked=%v users=%+v", mas.unlocked, syn.users)
+	}
+
+	// Exact verified email (case-insensitive) unlocks billing_locked account and binds subscription.
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_unlock_ok", map[string]any{
+		"type": "subscription.active",
+		"data": map[string]any{"subscription_id": "sub_unlock_ok"},
+	}))
+	if rec.Code != http.StatusOK || syn.users[locked].UserType != team.UserTypeTeam || len(mas.unlocked) != 1 || mas.unlocked[0] != "01J00000000000000000000081" {
+		t.Fatalf("verified-email unlock failed: code=%d user=%+v unlocked=%v", rec.Code, syn.users[locked], mas.unlocked)
+	}
+
+	// Earlier checkout ref still matches via refs[] even after a second Buy click overwrote top-level ref.
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_first_ref", map[string]any{
+		"type": "subscription.active",
+		"data": map[string]any{"subscription_id": "sub_first_ref"},
+	}))
+	if rec.Code != http.StatusOK || syn.users[active].UserType != team.UserTypeTeam {
+		t.Fatalf("multi-ref checkout failed to bind earlier checkout: code=%d user=%+v", rec.Code, syn.users[active])
+	}
+
+	// Unbound active subscription whose payment hasn't settled yet returns 503 so Dodo retries.
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedWebhook(t, cfg.DodoWebhookSecret, "msg_unsettled", map[string]any{
+		"type": "subscription.active",
+		"data": map[string]any{"subscription_id": "sub_unsettled"},
+	}))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unsettled unbound subscription code = %d, want 503", rec.Code)
 	}
 }
 

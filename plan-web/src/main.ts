@@ -7,6 +7,7 @@ import {
   buildStaticCheckoutUrl,
   generateCheckoutRef,
   isValidLocalMXID,
+  normalizeLocalInputToMXID,
   normalizeMembers,
   normalizeOwner,
   type TeamAccountData,
@@ -122,6 +123,12 @@ if (!enforceFrameGuard()) {
         actions.append(portal);
       }
       card.append(h1, intro, actions);
+      if (statusNotice) {
+        const notice = document.createElement("p");
+        notice.className = "notice";
+        notice.textContent = statusNotice;
+        card.append(notice);
+      }
       if (statusError) {
         const err = document.createElement("p");
         err.className = "error";
@@ -129,6 +136,46 @@ if (!enforceFrameGuard()) {
         card.append(err);
       }
       main.append(card);
+
+      // Signed-out self-service unlock for billing-locked accounts via verified email match.
+      const unlockCard = document.createElement("section");
+      unlockCard.className = "tc-surface card";
+      unlockCard.style.marginTop = "1.25rem";
+      unlockCard.innerHTML = `<div class="card-heading"><div><p class="eyebrow">Suspended Account</p><h2>Unlock a Billing-Locked Account</h2></div></div><p class="muted">If your account was locked after the unpaid period, enter your TeleCrypt username or Matrix ID and pay on Dodo using the same verified email address registered on your TeleCrypt account.</p>`;
+      const unlockInputWrap = document.createElement("div");
+      unlockInputWrap.className = "add-member";
+      unlockInputWrap.innerHTML = `<label>TeleCrypt username or Matrix ID<div><input class="tc-field" type="text" placeholder="username or @user:${cfg.serverName}" /></div></label>`;
+      const unlockInput = unlockInputWrap.querySelector("input")!;
+      unlockCard.append(unlockInputWrap);
+
+      const unlockList = document.createElement("ul");
+      unlockList.className = "member-list";
+      for (const tier of cfg.tiers) {
+        const li = document.createElement("li");
+        const info = document.createElement("span");
+        info.innerHTML = `<strong>${tier.name}</strong> — ${tier.priceLabel} · ${tier.storageLabel} · up to ${tier.seatLimit} members`;
+        const btn = document.createElement("button");
+        btn.className = "btn btn-sm";
+        btn.textContent = "Unlock & Buy";
+        btn.disabled = busy || !tier.productId;
+        btn.onclick = () => {
+          const mxid = normalizeLocalInputToMXID(unlockInput.value, cfg.serverName);
+          if (!mxid) {
+            statusError = `Enter a valid local username or Matrix ID like @user:${cfg.serverName}.`;
+            render();
+            return;
+          }
+          const returnUrl = new URL(currentRedirectUri());
+          returnUrl.searchParams.set("checkout", "submitted");
+          const url = buildStaticCheckoutUrl(cfg.dodoCheckoutBase, tier.productId, mxid, undefined, returnUrl.toString());
+          window.location.assign(url);
+        };
+        li.append(info, btn);
+        unlockList.append(li);
+      }
+      unlockCard.append(unlockList);
+      main.append(unlockCard);
+
       app.append(main);
       root.append(app);
       return;
@@ -214,12 +261,14 @@ if (!enforceFrameGuard()) {
               session = next;
             },
           );
+          const returnUrl = new URL(currentRedirectUri());
+          returnUrl.searchParams.set("checkout", "submitted");
           const url = buildStaticCheckoutUrl(
             cfg.dodoCheckoutBase,
             tier.productId,
             session.userId,
             ref,
-            currentRedirectUri(),
+            returnUrl.toString(),
           );
           window.location.assign(url);
         } catch (err) {
@@ -269,7 +318,13 @@ if (!enforceFrameGuard()) {
         rm.disabled = busy;
         rm.onclick = async () => {
           if (!session) return;
-          await saveTeam({ ...teamData, members: members.filter((m) => m !== mxid) }, "Team member removed.");
+          await mutateTeam(
+            (fresh, selfId) => ({
+              ...fresh,
+              members: normalizeMembers(fresh.members, selfId, cfg.serverName).filter((m) => m !== mxid),
+            }),
+            "Team member removed.",
+          );
         };
         li.append(span, rm);
         memberList.append(li);
@@ -298,7 +353,13 @@ if (!enforceFrameGuard()) {
         render();
         return;
       }
-      await saveTeam({ ...teamData, members: [...members, candidate] }, "Member added. Ask them to confirm your Matrix ID in Plan.");
+      await mutateTeam(
+        (fresh, selfId) => {
+          const current = normalizeMembers(fresh.members, selfId, cfg.serverName);
+          return current.includes(candidate) ? fresh : { ...fresh, members: [...current, candidate] };
+        },
+        "Member added. Ask them to confirm your Matrix ID in Plan.",
+      );
     };
     teamCard.append(addForm);
 
@@ -319,9 +380,11 @@ if (!enforceFrameGuard()) {
       if (!session || busy) return;
       const candidate = joinInput.value.trim();
       if (candidate === "") {
-        const next: TeamAccountData = { ...teamData };
-        delete next.owner;
-        await saveTeam(next, "Cleared team owner.");
+        await mutateTeam((fresh) => {
+          const next: TeamAccountData = { ...fresh };
+          delete next.owner;
+          return next;
+        }, "Cleared team owner.");
         return;
       }
       if (!isValidLocalMXID(candidate, cfg.serverName) || candidate === session.userId) {
@@ -329,7 +392,7 @@ if (!enforceFrameGuard()) {
         render();
         return;
       }
-      await saveTeam({ ...teamData, owner: candidate }, `Confirmed team owner ${candidate}.`);
+      await mutateTeam((fresh) => ({ ...fresh, owner: candidate }), `Confirmed team owner ${candidate}.`);
     };
     teamCard.append(joinForm);
 
@@ -339,13 +402,19 @@ if (!enforceFrameGuard()) {
     root.append(app);
   };
 
-  const saveTeam = async (next: TeamAccountData, message: string) => {
+  // Refresh authoritative Matrix account_data immediately before every edit so concurrent tabs
+  // merge their intended delta instead of silently overwriting each other.
+  const mutateTeam = async (apply: (fresh: TeamAccountData, selfId: string) => TeamAccountData, message: string) => {
     if (!session) return;
     statusError = "";
     statusNotice = "";
     busy = true;
     render();
     try {
+      const fresh = await readTeamAccountData(cfg.backendOrigin, session, (updated) => {
+        session = updated;
+      });
+      const next = apply(fresh, session.userId);
       await writeTeamAccountData(cfg.backendOrigin, session, next, (updated) => {
         session = updated;
       });
@@ -365,6 +434,13 @@ if (!enforceFrameGuard()) {
 
   const init = async () => {
     busy = true;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("checkout") === "submitted") {
+      statusNotice = "Checkout submitted. Your plan updates automatically once payment confirms.";
+      params.delete("checkout");
+      const clean = params.toString() ? `${currentRedirectUri()}?${params.toString()}` : currentRedirectUri();
+      window.history.replaceState({}, document.title, clean);
+    }
     render();
     try {
       session = (await completeLoginIfCallback(cfg.backendOrigin)) ?? loadSession();
@@ -375,8 +451,10 @@ if (!enforceFrameGuard()) {
       }
     } catch (err) {
       statusError = err instanceof Error ? err.message : "Sign-in failed.";
-      session = null;
-      teamData = {};
+      if (err instanceof SessionExpiredError) {
+        session = null;
+        teamData = {};
+      }
     } finally {
       busy = false;
       render();

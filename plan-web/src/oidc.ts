@@ -175,24 +175,43 @@ export async function completeLoginIfCallback(backendOrigin: string): Promise<Se
   const tokens = (await tokenRes.json()) as { access_token?: string; refresh_token?: string };
   if (!tokens.access_token) throw new Error("Token exchange returned no access_token");
 
-  const whoRes = await fetch(`${backendOrigin}/_matrix/client/v3/account/whoami`, {
-    headers: { Authorization: `Bearer ${tokens.access_token}`, Accept: "application/json" },
-  });
-  if (!whoRes.ok) throw new Error(`Matrix identity check failed (${whoRes.status})`);
-  const who = (await whoRes.json()) as { user_id?: string };
-  if (!who.user_id) throw new Error("Matrix whoami returned no user_id");
-
-  const session: Session = {
-    userId: who.user_id,
-    accessToken: tokens.access_token,
-    refreshToken: tokens.refresh_token,
-    clientId: pending.clientId,
-    issuer: meta.issuer,
-    tokenEndpoint: meta.token_endpoint,
-    revocationEndpoint: meta.revocation_endpoint,
+  const revokeNewlyIssued = async () => {
+    if (!meta.revocation_endpoint) return;
+    const issued = [tokens.refresh_token, tokens.access_token].filter((t): t is string => Boolean(t));
+    await Promise.all(
+      issued.map((token) =>
+        fetch(meta.revocation_endpoint!, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ token, client_id: pending!.clientId }),
+        }).catch(() => undefined),
+      ),
+    );
   };
-  sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
-  return session;
+
+  try {
+    const whoRes = await fetch(`${backendOrigin}/_matrix/client/v3/account/whoami`, {
+      headers: { Authorization: `Bearer ${tokens.access_token}`, Accept: "application/json" },
+    });
+    if (!whoRes.ok) throw new Error(`Matrix identity check failed (${whoRes.status})`);
+    const who = (await whoRes.json()) as { user_id?: string };
+    if (!who.user_id) throw new Error("Matrix whoami returned no user_id");
+
+    const session: Session = {
+      userId: who.user_id,
+      accessToken: tokens.access_token,
+      refreshToken: tokens.refresh_token,
+      clientId: pending.clientId,
+      issuer: meta.issuer,
+      tokenEndpoint: meta.token_endpoint,
+      revocationEndpoint: meta.revocation_endpoint,
+    };
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    return session;
+  } catch (err) {
+    await revokeNewlyIssued();
+    throw err;
+  }
 }
 
 export function clearSession(): void {
@@ -208,18 +227,13 @@ export async function refreshSession(backendOrigin: string, session: Session): P
   let tokenEndpoint = session.tokenEndpoint;
   let revocationEndpoint = session.revocationEndpoint;
   if (!tokenEndpoint) {
-    try {
-      const meta = await discoverOidc(backendOrigin);
-      if (meta.issuer !== session.issuer) {
-        clearSession();
-        return null;
-      }
-      tokenEndpoint = meta.token_endpoint;
-      revocationEndpoint = revocationEndpoint ?? meta.revocation_endpoint;
-    } catch {
+    const meta = await discoverOidc(backendOrigin);
+    if (meta.issuer !== session.issuer) {
       clearSession();
       return null;
     }
+    tokenEndpoint = meta.token_endpoint;
+    revocationEndpoint = revocationEndpoint ?? meta.revocation_endpoint;
   }
   const res = await fetch(tokenEndpoint, {
     method: "POST",
@@ -232,19 +246,20 @@ export async function refreshSession(backendOrigin: string, session: Session): P
   });
   if (!res.ok) {
     const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
-    if (
-      (res.status === 400 || res.status === 401) &&
-      (errBody?.error === "invalid_client" || errBody?.error === "unauthorized_client")
-    ) {
+    const isAuthRejection = res.status === 400 || res.status === 401;
+    if (isAuthRejection && (errBody?.error === "invalid_client" || errBody?.error === "unauthorized_client")) {
       clearCachedClientId(session.issuer, currentRedirectUri());
     }
-    clearSession();
-    return null;
+    if (isAuthRejection) {
+      clearSession();
+      return null;
+    }
+    // Preserve session on temporary 5xx/rate-limit provider errors so the user can retry.
+    throw new Error(`Temporary authentication error (${res.status}). Please retry.`);
   }
   const tokens = (await res.json()) as { access_token?: string; refresh_token?: string };
   if (!tokens.access_token) {
-    clearSession();
-    return null;
+    throw new Error("Token refresh returned an incomplete response. Please retry.");
   }
   const updated: Session = {
     ...session,

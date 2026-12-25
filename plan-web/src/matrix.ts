@@ -1,5 +1,12 @@
 import { refreshSession, type Session } from "./oidc";
-import { CHECKOUT_ACCOUNT_DATA_TYPE, TEAM_ACCOUNT_DATA_TYPE, type CheckoutReference, type TeamAccountData } from "./plan";
+import {
+  CHECKOUT_ACCOUNT_DATA_TYPE,
+  mergeCheckoutReference,
+  TEAM_ACCOUNT_DATA_TYPE,
+  type CheckoutAccountData,
+  type CheckoutReference,
+  type TeamAccountData,
+} from "./plan";
 
 export class SessionExpiredError extends Error {
   constructor() {
@@ -71,18 +78,32 @@ export async function writeCheckoutReference(
   session: Session,
   ref: CheckoutReference,
   onSessionUpdate?: (next: Session) => void,
-): Promise<void> {
+): Promise<CheckoutAccountData> {
   const url = `${backendOrigin}/_matrix/client/v3/user/${encodeURIComponent(session.userId)}/account_data/${encodeURIComponent(CHECKOUT_ACCOUNT_DATA_TYPE)}`;
+  let currentSession = session;
+  const track = (next: Session) => {
+    currentSession = next;
+    onSessionUpdate?.(next);
+  };
+  let existing: unknown = null;
+  const readRes = await matrixFetch(backendOrigin, currentSession, url, { headers: { Accept: "application/json" } }, track);
+  if (readRes.ok) {
+    existing = await readRes.json().catch(() => null);
+  } else if (readRes.status !== 404) {
+    throw new Error(`Could not load existing checkout state (${readRes.status})`);
+  }
+  const merged = mergeCheckoutReference(existing, ref);
   const res = await matrixFetch(
     backendOrigin,
-    session,
+    currentSession,
     url,
     {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(ref),
+      body: JSON.stringify(merged),
     },
-    onSessionUpdate,
+    track,
   );
   if (!res.ok) throw new Error(`Could not record checkout reference (${res.status})`);
+  return merged;
 }

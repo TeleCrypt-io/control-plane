@@ -254,9 +254,14 @@ func TestSweepFailureOrderingPreservesRetryability(t *testing.T) {
 	if syn.users["@recovered:stage.telecrypt.io"].UserType != team.BillingLockedUserType {
 		t.Fatalf("@recovered user_type cleared before MAS unlock: %q", syn.users["@recovered:stage.telecrypt.io"].UserType)
 	}
-	if len(mas.deactivated) != 0 {
-		t.Fatalf("@expired deactivated before media deletion succeeded: %v", mas.deactivated)
+	// Deactivation must occur before media deletion so Cashier can never resurrect a media-wiped account;
+	// on the retry sweep the deactivated-media purge cleans up the remaining media.
+	if len(mas.deactivated) != 1 || mas.deactivated[0] != "01J00000000000000000000043" {
+		t.Fatalf("@expired was not deactivated irreversibly before media deletion: %v", mas.deactivated)
 	}
+	deactAt := now
+	mas.users[2].DeactivatedAt = &deactAt
+	syn.mediaUsers = map[string]int{"@expired:stage.telecrypt.io": 2}
 
 	mas.failUnlock = nil
 	syn.failDeleteMedia = nil
@@ -264,13 +269,43 @@ func TestSweepFailureOrderingPreservesRetryability(t *testing.T) {
 		t.Fatalf("second sweep failed: %v", err)
 	}
 	want := []string{
+		"mas:deactivate:01J00000000000000000000043",
 		"mas:unlock:01J00000000000000000000042",
 		"synapse:set_user_type:@recovered:stage.telecrypt.io:free",
 		"synapse:delete_media:@expired:stage.telecrypt.io",
-		"mas:deactivate:01J00000000000000000000043",
 	}
 	if !slices.Equal(events, want) {
 		t.Fatalf("event order = %v, want %v", events, want)
+	}
+}
+
+func TestSweepNeverTouchesOperatorSuspendedAccounts(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	oldLock := now.Add(-95 * 24 * time.Hour)
+	mas := &fakeMAS{
+		users: []masadmin.User{
+			{ID: "01J00000000000000000000071", Username: "owner", CreatedAt: now.Add(-120 * 24 * time.Hour)},
+			{ID: "01J00000000000000000000072", Username: "abuser", CreatedAt: now.Add(-120 * 24 * time.Hour), LockedAt: &oldLock},
+		},
+	}
+	syn := &fakeSynapse{
+		users: map[string]synapseadmin.User{
+			"@owner:stage.telecrypt.io":  {MXID: "@owner:stage.telecrypt.io", UserType: team.UserTypeBusiness},
+			"@abuser:stage.telecrypt.io": {MXID: "@abuser:stage.telecrypt.io", UserType: team.BillingLockedUserType, Suspended: true},
+		},
+		accountData: map[string]map[string]map[string]any{
+			"@owner:stage.telecrypt.io":  {team.AccountDataType: {"members": []any{"@abuser:stage.telecrypt.io"}}},
+			"@abuser:stage.telecrypt.io": {team.AccountDataType: {"owner": "@owner:stage.telecrypt.io"}},
+		},
+	}
+	sw := NewLifecycleSweeper(mas, syn, nil, Config{ServerName: "stage.telecrypt.io"})
+	sw.now = func() time.Time { return now }
+
+	if err := sw.Sweep(context.Background()); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if len(mas.unlocked) != 0 || len(mas.deactivated) != 0 || len(syn.deleted) != 0 {
+		t.Fatalf("operator-suspended account was mutated: unlocked=%v deactivated=%v deleted=%v", mas.unlocked, mas.deactivated, syn.deleted)
 	}
 }
 

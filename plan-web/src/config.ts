@@ -48,45 +48,55 @@ export function loadConfig(env: Record<string, string | undefined> = import.meta
     }
   }
 
+  const tiers: PlanTierDef[] = [
+    {
+      key: "team",
+      name: "Team",
+      priceLabel: "€25 / month",
+      storageLabel: "5 GB shared",
+      seatLimit: 3,
+      productId: (env.VITE_DODO_PRODUCT_ID_TEAM ?? "").trim(),
+    },
+    {
+      key: "business",
+      name: "Business",
+      priceLabel: "€59 / month",
+      storageLabel: "25 GB shared",
+      seatLimit: 10,
+      productId: (env.VITE_DODO_PRODUCT_ID_BUSINESS ?? "").trim(),
+    },
+    {
+      key: "business_plus",
+      name: "Business+",
+      priceLabel: "€99 / month",
+      storageLabel: "100 GB shared",
+      seatLimit: 25,
+      productId: (env.VITE_DODO_PRODUCT_ID_BUSINESS_PLUS ?? "").trim(),
+    },
+    {
+      key: "max",
+      name: "Max",
+      priceLabel: "€299 / month",
+      storageLabel: "1 TB shared",
+      seatLimit: 100,
+      productId: (env.VITE_DODO_PRODUCT_ID_MAX ?? "").trim(),
+    },
+  ];
+  const seenProducts = new Set<string>();
+  for (const tier of tiers) {
+    if (!tier.productId) continue;
+    if (seenProducts.has(tier.productId)) {
+      throw new Error(`Duplicate Dodo product ID configured: ${tier.productId}`);
+    }
+    seenProducts.add(tier.productId);
+  }
+
   return {
     serverName,
     backendOrigin: `https://backend.${serverName}`,
     billingEnvironment,
     dodoCheckoutBase,
     dodoPortalUrl,
-    tiers: [
-      {
-        key: "team",
-        name: "Team",
-        priceLabel: "€25 / month",
-        storageLabel: "5 GB shared",
-        seatLimit: 3,
-        productId: (env.VITE_DODO_PRODUCT_ID_TEAM ?? "").trim(),
-      },
-      {
-        key: "business",
-        name: "Business",
-        priceLabel: "€59 / month",
-        storageLabel: "25 GB shared",
-        seatLimit: 10,
-        productId: (env.VITE_DODO_PRODUCT_ID_BUSINESS ?? "").trim(),
-      },
-      {
-        key: "business_plus",
-        name: "Business+",
-        priceLabel: "€99 / month",
-        storageLabel: "100 GB shared",
-        seatLimit: 25,
-        productId: (env.VITE_DODO_PRODUCT_ID_BUSINESS_PLUS ?? "").trim(),
-      },
-      {
-        key: "max",
-        name: "Max",
-        priceLabel: "€299 / month",
-        storageLabel: "1 TB shared",
-        seatLimit: 100,
-        productId: (env.VITE_DODO_PRODUCT_ID_MAX ?? "").trim(),
-      },
-    ],
+    tiers,
   };
 }

@@ -206,6 +206,59 @@ func listQuery(after string) string {
 	return v.Encode()
 }
 
+type userEmailAttrs struct {
+	UserID string `json:"user_id"`
+	Email  string `json:"email"`
+}
+
+// ListUserEmails returns all verified email addresses registered in MAS for userID.
+func (c *Client) ListUserEmails(ctx context.Context, userID string) ([]string, error) {
+	if !ValidULID(userID) {
+		return nil, fmt.Errorf("masadmin: list user emails: invalid user identity")
+	}
+	var out []string
+	after := ""
+	seenCursors := map[string]struct{}{}
+	for {
+		v := url.Values{}
+		v.Set("count", "false")
+		v.Set("page[first]", strconv.Itoa(listPageSize))
+		v.Set("filter[user]", userID)
+		if after != "" {
+			v.Set("page[after]", after)
+		}
+		var page paginatedResponse[userEmailAttrs]
+		if err := c.get(ctx, "/api/admin/v1/user-emails?"+v.Encode(), &page); err != nil {
+			return nil, fmt.Errorf("masadmin: list user emails: %w", err)
+		}
+		for _, r := range page.Data {
+			if r.Attributes.UserID != "" && r.Attributes.UserID != userID {
+				continue
+			}
+			email := strings.ToLower(strings.TrimSpace(r.Attributes.Email))
+			if email != "" {
+				out = append(out, email)
+			}
+		}
+		if page.Links.Next == "" {
+			break
+		}
+		if len(page.Data) == 0 {
+			return nil, fmt.Errorf("masadmin: list user emails returned a next page without data")
+		}
+		next := page.Data[len(page.Data)-1].ID
+		if next == "" || next == after {
+			return nil, fmt.Errorf("masadmin: list user emails returned a non-progressing cursor")
+		}
+		if _, seen := seenCursors[next]; seen {
+			return nil, fmt.Errorf("masadmin: list user emails returned a cursor cycle")
+		}
+		seenCursors[next] = struct{}{}
+		after = next
+	}
+	return out, nil
+}
+
 // DeactivateUser permanently removes a MAS account and asks the homeserver to erase its
 // account-owned data.
 func (c *Client) DeactivateUser(ctx context.Context, userID string) error {

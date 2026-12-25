@@ -36,21 +36,24 @@ type User struct {
 	Admin       bool
 	Deactivated bool
 	Erased      bool
+	Suspended   bool
 	UserType    string
 	ExternalIDs []ExternalID
 }
 
 type Client struct {
-	baseURL    string
-	adminToken string
-	httpClient *http.Client
+	baseURL         string
+	adminToken      string
+	httpClient      *http.Client
+	mediaHTTPClient *http.Client
 }
 
 func NewClient(baseURL, adminToken string) *Client {
 	return &Client{
-		baseURL:    strings.TrimRight(baseURL, "/"),
-		adminToken: adminToken,
-		httpClient: httpx.NewClient(15*time.Second, "synapseadmin"),
+		baseURL:         strings.TrimRight(baseURL, "/"),
+		adminToken:      adminToken,
+		httpClient:      httpx.NewClient(15*time.Second, "synapseadmin"),
+		mediaHTTPClient: httpx.NewClient(120*time.Second, "synapseadmin-media"),
 	}
 }
 
@@ -60,6 +63,7 @@ func (c *Client) ReadUser(ctx context.Context, mxid string) (User, error) {
 		Admin       any          `json:"admin"`
 		Deactivated any          `json:"deactivated"`
 		Erased      bool         `json:"erased"`
+		Suspended   any          `json:"suspended"`
 		UserType    *string      `json:"user_type"`
 		ExternalIDs []ExternalID `json:"external_ids"`
 	}
@@ -76,6 +80,7 @@ func (c *Client) ReadUser(ctx context.Context, mxid string) (User, error) {
 		Admin:       truthyFlag(raw.Admin),
 		Deactivated: truthyFlag(raw.Deactivated),
 		Erased:      raw.Erased,
+		Suspended:   truthyFlag(raw.Suspended),
 		UserType:    ut,
 		ExternalIDs: raw.ExternalIDs,
 	}, nil
@@ -228,15 +233,16 @@ func formatPaginationToken(raw any) (string, bool, error) {
 	}
 }
 
-// DeleteAllMedia removes all local media owned by mxid via Synapse's paginated admin endpoint.
+// DeleteAllMedia removes all local media owned by mxid via Synapse's paginated admin endpoint,
+// using smaller batches and a longer timeout suitable for remote SMB3 Storage Box deletions.
 func (c *Client) DeleteAllMedia(ctx context.Context, mxid string) error {
 	for {
 		var page struct {
 			Total   *int     `json:"total"`
 			Deleted []string `json:"deleted_media"`
 		}
-		path := "/_synapse/admin/v1/users/" + url.PathEscape(mxid) + "/media?from=0&limit=100"
-		if err := c.doJSON(ctx, http.MethodDelete, path, nil, &page); err != nil {
+		path := "/_synapse/admin/v1/users/" + url.PathEscape(mxid) + "/media?from=0&limit=25"
+		if err := c.doJSONWithClient(ctx, c.mediaHTTPClient, http.MethodDelete, path, nil, &page, defaultJSONLimitBytes); err != nil {
 			return err
 		}
 		if page.Total == nil || *page.Total != len(page.Deleted) {
@@ -252,7 +258,11 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 	return c.doJSONLimit(ctx, method, path, reqBody, respOut, defaultJSONLimitBytes)
 }
 
-func (c *Client) doJSONLimit(ctx context.Context, method, path string, reqBody any, respOut any, maxBytes int64) (resultErr error) {
+func (c *Client) doJSONLimit(ctx context.Context, method, path string, reqBody any, respOut any, maxBytes int64) error {
+	return c.doJSONWithClient(ctx, c.httpClient, method, path, reqBody, respOut, maxBytes)
+}
+
+func (c *Client) doJSONWithClient(ctx context.Context, client *http.Client, method, path string, reqBody any, respOut any, maxBytes int64) (resultErr error) {
 	var bodyReader *bytes.Reader
 	if reqBody != nil {
 		encoded, err := json.Marshal(reqBody)
@@ -275,7 +285,7 @@ func (c *Client) doJSONLimit(ctx context.Context, method, path string, reqBody a
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return httpx.WrapCause("synapseadmin "+method, err)
 	}

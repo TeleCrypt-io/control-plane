@@ -32,6 +32,10 @@ func run() error {
 		return err
 	}
 
+	if cfg.LifecycleLockFile == "" {
+		slog.Warn("LIFECYCLE_LOCK_FILE is unset; Cashier/Janitor cross-process lifecycle lock is disabled")
+	}
+
 	signalCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	ctx, cancel := context.WithTimeout(signalCtx, 10*time.Minute)

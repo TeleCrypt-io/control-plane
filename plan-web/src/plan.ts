@@ -12,6 +12,53 @@ export interface CheckoutReference {
   created_at: string;
 }
 
+export interface CheckoutAccountData extends CheckoutReference {
+  refs?: CheckoutReference[];
+}
+
+const MAX_PENDING_CHECKOUT_REFS = 5;
+const CHECKOUT_REF_RETENTION_MS = 48 * 60 * 60 * 1000;
+
+export function mergeCheckoutReference(
+  existing: unknown,
+  next: CheckoutReference,
+  nowMs: number = Date.now(),
+): CheckoutAccountData {
+  const candidates: CheckoutReference[] = [next];
+  const pushValid = (item: unknown) => {
+    if (!item || typeof item !== "object") return;
+    const obj = item as Record<string, unknown>;
+    if (
+      typeof obj.ref !== "string" ||
+      typeof obj.product_id !== "string" ||
+      typeof obj.created_at !== "string" ||
+      obj.ref === next.ref
+    ) {
+      return;
+    }
+    const createdMs = Date.parse(obj.created_at);
+    if (!Number.isFinite(createdMs) || nowMs - createdMs > CHECKOUT_REF_RETENTION_MS) return;
+    if (candidates.some((c) => c.ref === obj.ref)) return;
+    candidates.push({ ref: obj.ref, product_id: obj.product_id, created_at: obj.created_at });
+  };
+  if (existing && typeof existing === "object") {
+    const obj = existing as Record<string, unknown>;
+    pushValid(obj);
+    if (Array.isArray(obj.refs)) {
+      for (const entry of obj.refs) pushValid(entry);
+    }
+  }
+  const refs = candidates.slice(0, MAX_PENDING_CHECKOUT_REFS);
+  return { ...next, refs };
+}
+
+export function normalizeLocalInputToMXID(input: string, serverName: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  const candidate = trimmed.startsWith("@") ? trimmed : `@${trimmed}:${serverName}`;
+  return isValidLocalMXID(candidate, serverName) ? candidate : null;
+}
+
 const LOCALPART_RE = /^[0-9a-z=_+\-./]+$/;
 
 export function isValidLocalMXID(mxid: string, serverName: string): boolean {
@@ -57,14 +104,16 @@ export function buildStaticCheckoutUrl(
   checkoutBase: string,
   productId: string,
   userMXID: string,
-  checkoutRef: string,
+  checkoutRef?: string,
   returnUrl?: string,
 ): string {
   if (!productId) throw new Error("Checkout link is not configured for this plan.");
   const url = new URL(encodeURIComponent(productId), checkoutBase.endsWith("/") ? checkoutBase : `${checkoutBase}/`);
   url.searchParams.set("quantity", "1");
   url.searchParams.set("metadata_user", userMXID);
-  url.searchParams.set("metadata_checkout_ref", checkoutRef);
+  if (checkoutRef) {
+    url.searchParams.set("metadata_checkout_ref", checkoutRef);
+  }
   if (returnUrl) {
     url.searchParams.set("redirect_url", returnUrl);
   }

@@ -193,7 +193,8 @@ func (s *Sweeper) reconcileUserLocked(ctx context.Context, username, mxid string
 			}
 			return nil
 		}
-		if synUser.Erased {
+		if synUser.Erased || synUser.Suspended {
+			// Never alter accounts suspended deliberately by an operator for security/abuse.
 			return nil
 		}
 
@@ -217,12 +218,14 @@ func (s *Sweeper) reconcileUserLocked(ctx context.Context, username, mxid string
 				return nil
 			}
 			if user.LockedAt != nil && !now.Before(user.LockedAt.Add(removalLockDelay)) {
-				// Delete Synapse media before deactivating MAS so a transient Synapse error stays retryable.
-				if err := s.synapse.DeleteAllMedia(ctx, mxid); err != nil {
-					return fmt.Errorf("janitor: delete media %s: %w", mxid, err)
-				}
+				// Deactivate MAS identity FIRST so permanent removal is irreversible and Cashier
+				// cannot restore an account after its media is wiped. Any transient Synapse media
+				// deletion error is retried automatically by the deactivated-media cleanup path.
 				if err := s.mas.DeactivateUser(ctx, user.ID); err != nil && !errors.Is(err, masadmin.ErrUserNotFound) {
 					return fmt.Errorf("janitor: deactivate %s: %w", mxid, err)
+				}
+				if err := s.synapse.DeleteAllMedia(ctx, mxid); err != nil {
+					return fmt.Errorf("janitor: delete media %s: %w", mxid, err)
 				}
 				return nil
 			}

@@ -64,6 +64,9 @@ func run() error {
 		slog.Error("config", "error", err.Error())
 		return err
 	}
+	if cfg.LifecycleLockFile == "" {
+		slog.Warn("LIFECYCLE_LOCK_FILE is unset; Cashier/Janitor cross-process lifecycle lock is disabled")
+	}
 	synapse := synapseadmin.NewClient(cfg.SynapseAdminURL, cfg.SynapseAdminToken)
 	mas := masadmin.NewClient(cfg.MASAdminURL, cfg.MASAdminClientID, cfg.MASAdminClientSecret)
 	dodo := cashier.NewDodoClient(cfg.DodoAPIBaseURL, cfg.DodoAPIKey)
@@ -78,7 +81,7 @@ func run() error {
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
+		WriteTimeout:      120 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 

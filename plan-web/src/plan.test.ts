@@ -6,6 +6,8 @@ import {
   buildStaticCheckoutUrl,
   generateCheckoutRef,
   isValidLocalMXID,
+  mergeCheckoutReference,
+  normalizeLocalInputToMXID,
   normalizeMembers,
   normalizeOwner,
 } from "./plan";
@@ -223,5 +225,101 @@ describe("plan helpers", () => {
     );
     await expect(completeLoginIfCallback("https://backend.stage.telecrypt.io")).rejects.toThrow(/400/);
     expect(local.has(cacheKey)).toBe(false);
+  });
+
+  it("rejects duplicate product IDs, preserves session on transient 5xx refresh, revokes on callback failure, and merges pending checkout refs", async () => {
+    expect(() =>
+      loadConfig({
+        VITE_SERVER_NAME: "telecrypt.io",
+        VITE_BILLING_ENVIRONMENT: "test",
+        VITE_DODO_PRODUCT_ID_TEAM: "pdt_dup",
+        VITE_DODO_PRODUCT_ID_BUSINESS: "pdt_dup",
+      }),
+    ).toThrow(/duplicate/i);
+
+    // Multi-ref checkout append retains recent refs while trimming expired ones.
+    const now = Date.parse("2026-12-25T12:00:00Z");
+    const first = { ref: "ref-1-0123456789abcdef", product_id: "pdt_team", created_at: "2026-12-25T11:00:00Z" };
+    const second = { ref: "ref-2-0123456789abcdef", product_id: "pdt_business", created_at: "2026-12-25T11:30:00Z" };
+    const merged = mergeCheckoutReference(first, second, now);
+    expect(merged.ref).toBe(second.ref);
+    expect(merged.refs?.map((r) => r.ref)).toEqual([second.ref, first.ref]);
+
+    // Signed-out unlock URL omits metadata_checkout_ref and normalizes bare username.
+    expect(normalizeLocalInputToMXID("alice", "telecrypt.io")).toBe("@alice:telecrypt.io");
+    const unlockUrl = new URL(
+      buildStaticCheckoutUrl("https://test.checkout.dodopayments.com/buy/", "pdt_team", "@alice:telecrypt.io"),
+    );
+    expect(unlockUrl.searchParams.get("metadata_user")).toBe("@alice:telecrypt.io");
+    expect(unlockUrl.searchParams.has("metadata_checkout_ref")).toBe(false);
+
+    // Transient 503 during token refresh must NOT clear the stored session.
+    const store = installSessionStorage();
+    const session: Session = {
+      userId: "@alice:telecrypt.io",
+      accessToken: "expired-token",
+      refreshToken: "refresh-1",
+      clientId: "cid",
+      issuer: "https://backend.telecrypt.io/",
+      tokenEndpoint: "https://backend.telecrypt.io/oauth2/token",
+      revocationEndpoint: "https://backend.telecrypt.io/oauth2/revoke",
+    };
+    store.set("telecrypt-plan:session", JSON.stringify(session));
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(new Response("unauthorized", { status: 401 }))
+        .mockResolvedValueOnce(new Response("unavailable", { status: 503 })),
+    );
+    await expect(readTeamAccountData("https://backend.telecrypt.io", session)).rejects.toThrow(/503/);
+    expect(store.has("telecrypt-plan:session")).toBe(true);
+
+    // Callback whoami failure revokes newly obtained tokens.
+    const revoked: string[] = [];
+    vi.stubGlobal("document", { title: "Plan" });
+    vi.stubGlobal("window", {
+      location: { origin: "https://plan.telecrypt.io", pathname: "/", search: "?code=abc&state=st-2" },
+      history: { replaceState: vi.fn() },
+    });
+    store.set(
+      "telecrypt-plan:oidc-pending",
+      JSON.stringify({
+        verifier: "ver",
+        state: "st-2",
+        clientId: "cid",
+        redirectUri: "https://plan.telecrypt.io/",
+        issuer: "https://backend.telecrypt.io/",
+      }),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/openid-configuration")) {
+          return new Response(
+            JSON.stringify({
+              issuer: "https://backend.telecrypt.io/",
+              authorization_endpoint: "https://backend.telecrypt.io/authorize",
+              token_endpoint: "https://backend.telecrypt.io/oauth2/token",
+              revocation_endpoint: "https://backend.telecrypt.io/oauth2/revoke",
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/oauth2/token")) {
+          return new Response(JSON.stringify({ access_token: "new-acc", refresh_token: "new-ref" }), { status: 200 });
+        }
+        if (url.endsWith("/whoami")) {
+          return new Response("upstream down", { status: 502 });
+        }
+        if (url.endsWith("/oauth2/revoke")) {
+          revoked.push(String(init?.body));
+          return new Response("", { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      }),
+    );
+    await expect(completeLoginIfCallback("https://backend.telecrypt.io")).rejects.toThrow(/502/);
+    expect(revoked).toHaveLength(2);
   });
 });

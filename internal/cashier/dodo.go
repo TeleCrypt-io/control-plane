@@ -17,10 +17,15 @@ import (
 // ErrDodoNotFound reports a missing Dodo resource (404).
 var ErrDodoNotFound = errors.New("dodo: resource not found")
 
+type DodoCustomer struct {
+	Email string `json:"email"`
+}
+
 type DodoSubscription struct {
 	SubscriptionID string         `json:"subscription_id"`
 	ProductID      string         `json:"product_id"`
 	Status         string         `json:"status"`
+	Customer       DodoCustomer   `json:"customer"`
 	Metadata       map[string]any `json:"metadata"`
 }
 
