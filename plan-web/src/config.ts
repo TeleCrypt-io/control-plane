@@ -1,4 +1,4 @@
-import plansCatalog from "../../internal/team/plans.json";
+import plansCatalog from "../../internal/team/plans.json" with { type: "json" };
 
 export interface PlanTierDef {
   key: "team" | "business" | "business_plus" | "max";
